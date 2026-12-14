@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">DocScan</string>
+    <string name="status_prompt_paper">Đưa giấy vào khung hình</string>
+    <string name="status_searching">Đang tìm mép giấy…</string>
+    <string name="status_acquiring">Đang khóa mép giấy…</string>
+    <string name="status_holding">Đang giữ khung · %1$d%%</string>
+    <string name="status_detected">Đã nhận diện · %1$d%% · %2$d ms</string>
+    <string name="status_camera_permission_needed">Cần quyền camera để quét tài liệu</string>
+    <string name="status_camera_error">Không thể khởi động camera: %1$s</string>
+    <string name="status_photo_detected">Ảnh mẫu · %1$d%% · %2$d ms</string>
+    <string name="status_photo_missed">Ảnh mẫu · Không phát hiện giấy (%1$d ms)</string>
+    <string name="action_diag">Diag</string>
+    <string name="action_test_photo">Thử ảnh</string>
+    <string name="action_back_camera">Camera</string>
+    <string name="desc_camera_preview">Xem trước camera quét tài liệu</string>
+    <string name="desc_quad_overlay">Khung nhận diện bốn cạnh tài liệu</string>
+    <string name="desc_test_photo_view">Ảnh kiểm thử nhận diện tài liệu</string>
+</resources>
