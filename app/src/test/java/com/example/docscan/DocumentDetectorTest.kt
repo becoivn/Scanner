@@ -124,6 +124,23 @@ class DocumentDetectorTest {
         assertTrue("Bottom-right should be (300, 300)", norm.br == PointF2(300f, 300f))
     }
 
+    @Test
+    fun `temporal previousQuad prior maintains lock across slightly shifted frame`() {
+        val w = 640
+        val h = 480
+        val frame1Quad = rotatedRectQuad(cx = 315f, cy = 240f, rw = 240f, rh = 310f, angleDeg = 8f)
+        val y1 = renderQuadScene(w, h, rowStride = w, quad = frame1Quad, bgLuma = 90, docLuma = 215, withText = true)
+        val res1 = detector.detect(y1, w, h, rowStride = w, pixelStride = 1)
+        assertNotNull(res1)
+
+        val frame2Quad = rotatedRectQuad(cx = 321f, cy = 243f, rw = 240f, rh = 310f, angleDeg = 8f)
+        val y2 = renderQuadScene(w, h, rowStride = w, quad = frame2Quad, bgLuma = 90, docLuma = 215, withText = true)
+        val res2 = detector.detect(y2, w, h, rowStride = w, pixelStride = 1, previousQuad = res1!!.quad)
+        assertNotNull("Expected tracked quad with previousQuad prior", res2)
+        val err = meanCornerError(frame2Quad, res2!!.quad)
+        assertTrue("Tracked corner error too high: $err px", err <= 6.0f)
+    }
+
     private fun rotatedRectQuad(cx: Float, cy: Float, rw: Float, rh: Float, angleDeg: Float): DocumentQuad {
         val rad = Math.toRadians(angleDeg.toDouble())
         val c = cos(rad).toFloat()

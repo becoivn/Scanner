@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "notes": "Clean unannotated images (no drawn overlays) with [tl, tr, br, bl] ground-truth coordinates.",
+  "samples": [
+    {
+      "id": "GT01_chroma_cream_on_beige_wood",
+      "file": "gt01_chroma_cream_on_beige_wood.png",
+      "category": "low_luma_contrast",
+      "description": "Cream paper with matching luma (~198) on warm beige wood desk (~194), separated primarily by color",
+      "corners": [[233.55258, 66.313965], [465.21658, 111.344894], [406.44742, 413.68604], [174.78342, 368.65512]]
+    },
+    {
+      "id": "GT02_steep_perspective_keystone",
+      "file": "gt02_steep_perspective_keystone.png",
+      "category": "steep_perspective",
+      "description": "Tilted phone camera angle causing ~36deg convergence between left and right sides",
+      "corners": [[185.0, 55.0], [445.0, 65.0], [548.0, 415.0], [95.0, 405.0]]
+    },
+    {
+      "id": "GT03_open_book_spine_shadow",
+      "file": "gt03_open_book_spine_shadow.png",
+      "category": "open_book",
+      "description": "Open 2-page book with strong vertical center spine crease and soft gutter shading",
+      "corners": [[135.06653, 89.23244], [524.1165, 116.437454], [504.9335, 390.76758], [115.88349, 363.56256]]
+    },
+    {
+      "id": "GT04_inner_bold_table_border",
+      "file": "gt04_inner_bold_table_border.png",
+      "category": "inner_border",
+      "description": "Printed black table box 14px inside light-gray desk paper edge; must lock outer paper edge",
+      "corners": [[171.79768, 105.18666], [414.769, 66.7038], [464.2023, 378.81332], [221.23097, 417.2962]]
+    },
+    {
+      "id": "GT05_dense_text_diagonal_shadow",
+      "file": "gt05_dense_text_diagonal_shadow.png",
+      "category": "shadow_and_dense_text",
+      "description": "Dense printed text + harsh diagonal phone/hand shadow crossing bottom-right corner",
+      "corners": [[248.68677, 54.69107], [481.3121, 121.395294], [395.31326, 421.30893], [162.6879, 354.6047]]
+    },
+    {
+      "id": "GT06_specular_glare_top_corner",
+      "file": "gt06_specular_glare_top_corner.png",
+      "category": "glare",
+      "description": "Bright lamp glare hotspot washing out top-right corner contrast on light desk",
+      "corners": [[158.0, 76.0], [468.0, 84.0], [486.0, 402.0], [142.0, 396.0]]
+    },
+    {
+      "id": "GT07_thumb_occlusion_blurry",
+      "file": "gt07_thumb_occlusion_blurry.png",
+      "category": "occlusion_blur",
+      "description": "Thumb occluding ~30% of right edge with mild camera motion blur",
+      "corners": [[163.97195, 121.33978], [395.79416, 59.223206], [476.02805, 358.66022], [244.20584, 420.7768]]
+    },
+    {
+      "id": "GT08_dark_book_cover_on_white_table",
+      "file": "gt08_dark_book_cover_on_white_table.png",
+      "category": "inverted_polarity",
+      "description": "Dark navy book cover on bright white desk (inverted luma polarity)",
+      "corners": [[239.21689, 65.35153], [469.16824, 118.43997], [400.7831, 414.64847], [170.83176, 361.56003]]
+    },
+    {
+      "id": "GT09_closeup_clipped_a4",
+      "file": "gt09_closeup_clipped_a4.png",
+      "category": "closeup_a4",
+      "description": "Large close-up A4 sheet filling ~78% of frame near boundaries",
+      "corners": [[52.0, 22.0], [582.0, 34.0], [598.0, 444.0], [42.0, 438.0]]
+    },
+    {
+      "id": "GT10_ruled_notebook_wood",
+      "file": "gt10_ruled_notebook_wood.png",
+      "category": "ruled_notebook",
+      "description": "Ruled notebook sheet rotated 24deg with lines extending to edges on wood desk",
+      "corners": [[278.25943, 55.046097], [490.20197, 149.40901], [365.74054, 428.95392], [153.79803, 334.591]]
+    },
+    {
+      "id": "GT11_open_book_curved_gutter",
+      "file": "gt11_open_book_curved_gutter.png",
+      "category": "open_book_curved",
+      "description": "Open book spread with 8px curved page dip near center spine and gutter shading",
+      "corners": [[114.05045, 126.90805], [497.93594, 86.560074], [525.9496, 353.09192], [142.06409, 393.4399]]
+    },
+    {
+      "id": "GT12_tilted_narrow_receipt",
+      "file": "gt12_tilted_narrow_receipt.png",
+      "category": "narrow_receipt",
+      "description": "Narrow ~2:1 thermal receipt tilted 32deg on medium slate desk",
+      "corners": [[333.1408, 59.254944], [475.61285, 148.28137], [302.8592, 424.74506], [160.38712, 335.71863]]
+    },
+    {
+      "id": "NEG01_empty_wood_desk",
+      "file": "neg01_empty_wood_desk.png",
+      "category": "hard_negative",
+      "description": "Empty wood grain desk with subtle vignette",
+      "corners": null
+    },
+    {
+      "id": "NEG02_keyboard_clutter",
+      "file": "neg02_keyboard_clutter.png",
+      "category": "hard_negative",
+      "description": "Keyboard grid pattern on dark desk",
+      "corners": null
+    },
+    {
+      "id": "NEG03_tiled_grout_grid",
+      "file": "neg03_tiled_grout_grid.png",
+      "category": "hard_negative",
+      "description": "Tiled table surface with dark grout lines",
+      "corners": null
+    },
+    {
+      "id": "NEG04_diagonal_shadow_empty",
+      "file": "neg04_diagonal_shadow_empty.png",
+      "category": "hard_negative",
+      "description": "Empty light desk with sharp cast diagonal shadow",
+      "corners": null
+    }
+  ]
+}

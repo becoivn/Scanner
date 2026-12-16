@@ -93,4 +93,86 @@ class LiveQuadStabilizerTest {
         assertEquals(TrackingState.SEARCHING, lost.state)
         assertNull(lost.stabilizedQuad)
     }
+
+    @Test
+    fun `stationary dwell ramps stabilityScore to full auto-capture readiness`() {
+        val stabilizer = LiveQuadStabilizer()
+        val steady = quadAt(120f, 90f, conf = 0.85f)
+        var lastScore = 0f
+        repeat(18) {
+            val out = stabilizer.updateDetailed(steady, motionScore = 0.03f)
+            assertEquals(TrackingState.LOCKED, out.state)
+            lastScore = out.stabilityScore
+        }
+        assertEquals(1.0f, lastScore, 0.01f)
+
+        val moved = quadAt(160f, 110f, conf = 0.85f)
+        val movedOut = stabilizer.updateDetailed(moved, motionScore = 0.65f)
+        assertTrue("Motion should drop stabilityScore, got ${movedOut.stabilityScore}", movedOut.stabilityScore < 0.9f)
+    }
+
+    @Test
+    fun `antiShakeMode suppresses larger jitter and extends hold window`() {
+        val stabilizer = LiveQuadStabilizer(maxHoldFramesStatic = 4, maxHoldFramesMoving = 2)
+        val base = quadAt(100f, 100f, conf = 0.85f)
+        stabilizer.updateDetailed(base, motionScore = 0.05f, antiShakeMode = true)
+
+        // ~3px shake (~0.009 * diag) should stay within anti-shake deadband
+        val shaken = quadAt(103f, 102f, conf = 0.85f)
+        val out = stabilizer.updateDetailed(shaken, motionScore = 0.19f, antiShakeMode = true)
+        val stabilized = requireNotNull(out.stabilizedQuad)
+        assertTrue("Anti-shake deadband should keep shift < 0.15px, got ${stabilized.tl.x - 100f}",
+            stabilized.tl.x - 100f < 0.15f)
+
+        // Holds longer than default 4 frames during brief occlusion
+        repeat(8) {
+            val held = stabilizer.updateDetailed(null, motionScore = 0.10f, antiShakeMode = true)
+            assertEquals(TrackingState.HOLDING, held.state)
+        }
+    }
+
+    @Test
+    fun `single-corner outlier jump is damped while calm corners hold`() {
+        val stabilizer = LiveQuadStabilizer()
+        val base = quadAt(100f, 100f, conf = 0.85f)
+        stabilizer.updateDetailed(base, motionScore = 0.04f)
+
+        // Simulate 3 calm corners and 1 corner (br) jumping 36px inward onto a table border
+        val glitched = DocumentQuad(
+            tl = PointF2(101f, 100f),
+            tr = PointF2(301f, 100f),
+            br = PointF2(264f, 344f),
+            bl = PointF2(101f, 380f),
+            confidence = 0.80f
+        )
+        val out = stabilizer.updateDetailed(glitched, motionScore = 0.06f)
+        val stab = out.stabilizedQuad!!
+        // Single outlier corner should not snap > 6px in 1 frame
+        assertTrue("Expected outlier corner BR to stay damped near 300, got ${stab.br.x}", stab.br.x > 294f)
+    }
+
+    @Test
+    fun `stabilityScore accumulates by wall-clock milliseconds independent of frame rate`() {
+        val stab60fps = LiveQuadStabilizer(targetSteadyMs = 600f)
+        val stab20fps = LiveQuadStabilizer(targetSteadyMs = 600f)
+        val steady = quadAt(120f, 90f, conf = 0.85f)
+
+        // Both run for ~320ms: 20 frames @ 16ms vs 6 frames @ 50ms -> neither should reach 1.0 yet
+        var score60 = 0f
+        repeat(20) {
+            score60 = stab60fps.updateDetailed(steady, motionScore = 0.03f, frameIntervalMs = 16L).stabilityScore
+        }
+        var score20 = 0f
+        repeat(7) {
+            score20 = stab20fps.updateDetailed(steady, motionScore = 0.03f, frameIntervalMs = 50L).stabilityScore
+        }
+        assertTrue("60fps after 320ms should be ~0.5, got $score60", score60 in 0.40f..0.70f)
+        assertTrue("20fps after 300ms should be ~0.5, got $score20", score20 in 0.40f..0.70f)
+
+        // Continue another 350ms -> both hit 1.0
+        repeat(24) { score60 = stab60fps.updateDetailed(steady, motionScore = 0.03f, frameIntervalMs = 16L).stabilityScore }
+        repeat(8) { score20 = stab20fps.updateDetailed(steady, motionScore = 0.03f, frameIntervalMs = 50L).stabilityScore }
+        assertEquals(1.0f, score60, 0.01f)
+        assertEquals(1.0f, score20, 0.01f)
+    }
 }

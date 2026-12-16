@@ -181,9 +181,14 @@ class DocumentEvaluationBenchmarkTest {
                 else -> renderScenario(w, h, expected!!, BgType.WOOD_GRAIN, docLuma = 220, bgLuma = 85, withText = true, sensorNoise = 6)
             }
 
-            val motion = motionEstimator.computeMotionDiff(yPlane, w, h, w)
+            val motionEst = motionEstimator.estimateMotion(yPlane, w, h, w)
             val detected = detector.detect(yPlane, w, h, w)
-            val stabOut = stabilizer.updateDetailed(detected?.quad, motion)
+            val stabOut = stabilizer.updateDetailed(
+                current = detected?.quad,
+                motionScore = motionEst.score,
+                shiftX = motionEst.dx,
+                shiftY = motionEst.dy
+            )
 
             if (f >= 3 && framesToLock < 0 && stabOut.state == TrackingState.LOCKED) {
                 framesToLock = f - 3 + 1
@@ -191,8 +196,9 @@ class DocumentEvaluationBenchmarkTest {
             if (f in 5..21 && stabOut.stabilizedQuad == null) {
                 dropsDuringActive++
             }
-            if (f in 6..14 && stabOut.stabilizedQuad != null && expected != null) {
-                val lag = QuadMetrics.meanCornerError(expected, stabOut.stabilizedQuad!!)
+            val stabQuad = stabOut.stabilizedQuad
+            if (f in 6..14 && stabQuad != null && expected != null) {
+                val lag = QuadMetrics.meanCornerError(expected, stabQuad)
                 if (lag > maxPanLagPx) maxPanLagPx = lag
             }
         }

@@ -33,6 +33,21 @@ class MotionEstimatorTest {
         assertTrue("Expected high motion score for shifted doc, got $motion", motion >= 0.55f)
     }
 
+    @Test
+    fun `estimateMotion recovers coherent translation vector dx dy`() {
+        val estimator = MotionEstimator()
+        val w = 320
+        val h = 240
+        val frame1 = makeDocFrame(w, h, docX = 60, docY = 50, base = 45, doc = 215)
+        // Shift right by ~16px and down by ~13px (~1 grid cell)
+        val frame2 = makeDocFrame(w, h, docX = 76, docY = 63, base = 45, doc = 215)
+
+        estimator.estimateMotion(frame1, w, h, w)
+        val est = estimator.estimateMotion(frame2, w, h, w)
+        assertTrue("Expected positive dx, got ${est.dx}", est.dx > 6f)
+        assertTrue("Expected positive dy, got ${est.dy}", est.dy > 4f)
+    }
+
     private fun makeDocFrame(w: Int, h: Int, docX: Int, docY: Int, base: Int, doc: Int): ByteArray {
         val out = ByteArray(w * h) { base.toByte() }
         for (y in docY until (docY + 120).coerceAtMost(h)) {
