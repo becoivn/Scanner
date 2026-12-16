@@ -22,7 +22,7 @@ internal object ScannerUiFactory {
         context: Context,
         label: String,
         density: Float,
-        bgColor: Int = 0xAA162620.toInt(),
+        bgColor: Int = 0xCC161B26.toInt(),
         textColor: Int = Color.WHITE
     ): TextView {
         val minTouch = (48 * density).toInt()

@@ -46,13 +46,13 @@ class CropAdjustView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF3B82F6.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2.4f * density
         strokeJoin = Paint.Join.ROUND
     }
     private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF2553E8.toInt()
         style = Paint.Style.FILL
     }
     private val handleRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -62,7 +62,7 @@ class CropAdjustView @JvmOverloads constructor(
     }
     private val loupePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val loupeCrossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCC20D68A.toInt()
+        color = 0xCC60A5FA.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
     }

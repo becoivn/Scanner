@@ -1,6 +1,7 @@
 package com.example.docscan
 
 import com.example.docscan.engine.PerspectiveWarper
+import com.example.docscan.engine.ScanFilterMode
 import com.example.docscan.model.DocumentQuad
 import com.example.docscan.model.PointF2
 import org.junit.Assert.assertEquals
@@ -91,5 +92,60 @@ class PerspectiveWarperTest {
         val (lw, lh) = PerspectiveWarper.estimateOutputSize(landscapeSkewed, maxSide = 1600, forceA4 = true)
         assertEquals(1600, lw)
         assertEquals(1131, lh)
+    }
+
+    @Test
+    fun `camscanner filters flatten shadow gradient, keep crisp dark ink, and preserve red stamp`() {
+        val w = 160
+        val h = 120
+        val src = IntArray(w * h)
+        for (y in 0 until h) {
+            // Left side lit (225), right side cast under desk shadow (135)
+            for (x in 0 until w) {
+                val bg = if (x < w / 2) 224 else 136
+                val isText = (y in 44..48 && x in 20..140 && (x % 6) < 4)
+                val isStamp = (y in 76..88 && x in 96..112)
+                src[y * w + x] = when {
+                    isText -> (0xFF shl 24) or (34 shl 16) or (34 shl 8) or 34
+                    isStamp -> (0xFF shl 24) or (175 shl 16) or (38 shl 8) or 42
+                    else -> (0xFF shl 24) or (bg shl 16) or (bg shl 8) or bg
+                }
+            }
+        }
+
+        val shadowBgSampleIdx = 20 * w + 128
+        val textSampleIdx = 46 * w + 32
+        val stampSampleIdx = 82 * w + 104
+
+        for (mode in ScanFilterMode.entries) {
+            val out = PerspectiveWarper.applyFilterPixels(src, w, h, mode)
+            assertEquals(src.size, out.size)
+
+            val bgPixel = out[shadowBgSampleIdx]
+            val bgLuma = (((bgPixel ushr 16) and 0xFF) + ((bgPixel ushr 8) and 0xFF) + (bgPixel and 0xFF)) / 3
+            val inkPixel = out[textSampleIdx]
+            val inkLuma = (((inkPixel ushr 16) and 0xFF) + ((inkPixel ushr 8) and 0xFF) + (inkPixel and 0xFF)) / 3
+
+            if (mode != ScanFilterMode.ORIGINAL) {
+                assertTrue("$mode should lift shadowed paper >= 175, got $bgLuma", bgLuma >= 175)
+                assertTrue("$mode should keep text ink dark <= 90, got $inkLuma", inkLuma <= 90)
+            }
+
+            if (mode == ScanFilterMode.ENHANCED || mode == ScanFilterMode.AUTO_CLEAN) {
+                val st = out[stampSampleIdx]
+                val sr = (st ushr 16) and 0xFF
+                val sg = (st ushr 8) and 0xFF
+                assertTrue("$mode should preserve red stamp chroma (R=$sr, G=$sg)", sr - sg >= 80)
+            }
+
+            if (mode == ScanFilterMode.GRAYSCALE || mode == ScanFilterMode.BLACK_WHITE) {
+                val p = out[stampSampleIdx]
+                val r = (p ushr 16) and 0xFF
+                val g = (p ushr 8) and 0xFF
+                val b = p and 0xFF
+                assertEquals(r, g)
+                assertEquals(g, b)
+            }
+        }
     }
 }

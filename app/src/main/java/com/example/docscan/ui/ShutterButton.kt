@@ -25,7 +25,7 @@ class ShutterButton @JvmOverloads constructor(
         strokeWidth = 4f * density
     }
     private val progressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF3B82F6.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 4.5f * density
         strokeCap = Paint.Cap.ROUND
@@ -35,7 +35,7 @@ class ShutterButton @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val innerReadyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF2553E8.toInt()
         style = Paint.Style.FILL
     }
     private val arcBounds = RectF()

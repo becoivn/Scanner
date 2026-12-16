@@ -81,7 +81,7 @@ class PdfReaderController(
 
     private fun buildUi(density: Float): FrameLayout {
         val container = FrameLayout(activity).apply {
-            setBackgroundColor(0xFF0E1512.toInt())
+            setBackgroundColor(0xFF0E121B.toInt())
             visibility = View.GONE
         }
 
@@ -114,7 +114,7 @@ class PdfReaderController(
         val topHeader = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xE60A110E.toInt())
+            setBackgroundColor(0xF0111622.toInt())
             setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
             addView(closeBtn, LinearLayout.LayoutParams(-2, -2))
             addView(titleText, LinearLayout.LayoutParams(0, -2, 1f))
@@ -129,7 +129,7 @@ class PdfReaderController(
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            background = ScannerUiFactory.pillDrawable(0xAA162620.toInt(), 16f, density)
+            background = ScannerUiFactory.pillDrawable(0xCC1E2638.toInt(), 16f, density)
             setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
@@ -140,7 +140,7 @@ class PdfReaderController(
                 }
             }
         }
-        val searchGoBtn = ScannerUiFactory.makeActionPill(activity, "Tìm", density, 0xFF19B77A.toInt()).apply {
+        val searchGoBtn = ScannerUiFactory.makeActionPill(activity, "Tìm", density, 0xFF2553E8.toInt()).apply {
             setOnClickListener { runSearch() }
         }
         val prevMatchBtn = ScannerUiFactory.makeActionPill(activity, "‹", density).apply {
@@ -151,13 +151,13 @@ class PdfReaderController(
         }
         searchCountText = TextView(activity).apply {
             textSize = 12f
-            setTextColor(0xFFE6FFF4.toInt())
+            setTextColor(0xFFDCE5FF.toInt())
             setPadding((6 * density).toInt(), 0, (6 * density).toInt(), 0)
         }
         searchBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xEE101A16.toInt())
+            setBackgroundColor(0xEE141926.toInt())
             setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
             visibility = View.GONE
             val gap = (6 * density).toInt()
@@ -185,7 +185,7 @@ class PdfReaderController(
         pageIndicatorText = TextView(activity).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = ScannerUiFactory.pillDrawable(0xB80D1F1A.toInt(), 18f, density)
+            background = ScannerUiFactory.pillDrawable(0xCC111622.toInt(), 18f, density)
             setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
         }
         nextPageBtn = ScannerUiFactory.makeActionPill(activity, "›", density).apply {
@@ -203,10 +203,10 @@ class PdfReaderController(
         yellowBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_color_yellow), density, 0xCCFFB300.toInt()).apply {
             setOnClickListener { selectColor(HighlightColor.YELLOW, density) }
         }
-        greenBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_color_green), density, 0xAA162620.toInt()).apply {
+        greenBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_color_green), density, 0xCC161B26.toInt()).apply {
             setOnClickListener { selectColor(HighlightColor.GREEN, density) }
         }
-        pinkBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_color_pink), density, 0xAA162620.toInt()).apply {
+        pinkBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_color_pink), density, 0xCC161B26.toInt()).apply {
             setOnClickListener { selectColor(HighlightColor.PINK, density) }
         }
         colorBar = LinearLayout(activity).apply {
@@ -225,13 +225,13 @@ class PdfReaderController(
         rotateBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_rotate), density).apply {
             setOnClickListener { rotateCurrentPage() }
         }
-        deleteBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_delete_page), density, 0xAA7F1D1D.toInt()).apply {
+        deleteBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_delete_page), density, 0xCC8A2626.toInt()).apply {
             setOnClickListener { deleteCurrentPage() }
         }
         undoBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_undo), density).apply {
             setOnClickListener { undoLastEdit() }
         }
-        saveBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_save), density, 0xFF19B77A.toInt()).apply {
+        saveBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_save), density, 0xFF2553E8.toInt()).apply {
             setOnClickListener {
                 val base = engine.displayTitle.substringBeforeLast('.').ifBlank { "DocScan" }
                 onRequestSavePdf("${base}_edited.pdf")
@@ -254,7 +254,7 @@ class PdfReaderController(
         }
         val toolScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
-            setBackgroundColor(0xE60A110E.toInt())
+            setBackgroundColor(0xF0111622.toInt())
             setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
             addView(toolStrip)
         }
@@ -370,7 +370,7 @@ class PdfReaderController(
         pageView.activeHighlightColor = currentColor.argb
         colorBar.visibility = if (highlightEnabled) View.VISIBLE else View.GONE
         highlightBtn.background = ScannerUiFactory.pillDrawable(
-            if (highlightEnabled) 0xCCFFB300.toInt() else 0xAA162620.toInt(),
+            if (highlightEnabled) 0xCCFFB300.toInt() else 0xCC161B26.toInt(),
             22f,
             density
         )
@@ -382,9 +382,9 @@ class PdfReaderController(
     private fun selectColor(color: HighlightColor, density: Float) {
         currentColor = color
         pageView.activeHighlightColor = color.argb
-        yellowBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.YELLOW) 0xCCFFB300.toInt() else 0xAA162620.toInt(), 22f, density)
-        greenBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.GREEN) 0xCC19B77A.toInt() else 0xAA162620.toInt(), 22f, density)
-        pinkBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.PINK) 0xCCEC4899.toInt() else 0xAA162620.toInt(), 22f, density)
+        yellowBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.YELLOW) 0xCCFFB300.toInt() else 0xCC161B26.toInt(), 22f, density)
+        greenBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.GREEN) 0xCC2553E8.toInt() else 0xCC161B26.toInt(), 22f, density)
+        pinkBtn.background = ScannerUiFactory.pillDrawable(if (color == HighlightColor.PINK) 0xCCEC4899.toInt() else 0xCC161B26.toInt(), 22f, density)
     }
 
     private fun commitHighlight(unrotatedNormRect: RectF) {

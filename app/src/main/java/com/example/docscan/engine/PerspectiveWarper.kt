@@ -11,15 +11,20 @@ import kotlin.math.roundToInt
 
 enum class ScanFilterMode {
     ORIGINAL,
+    AUTO_CLEAN,
     ENHANCED,
+    SHARP_DOC,
+    GRAYSCALE,
     BLACK_WHITE
 }
 
 /**
- * Pure Kotlin 4-point projective homography warper and document tone processor.
+ * Pure Kotlin 4-point projective homography warper, illumination flattener, and CamScanner-grade
+ * document enhancement filters:
  * - Maps destination rectangular coordinates -> source quad coordinates via 8x8 linear solver.
  * - Uses bilinear interpolation for crisp dewarped text edges.
- * - Provides shadow-resilient integral-image adaptive thresholding for B&W scans.
+ * - Uses coarse paper-background morphological dilation envelope (1/8 resolution) so uneven book
+ *   folds and shadows flatten smoothly without creating dark halos around dense text.
  */
 object PerspectiveWarper {
 
@@ -46,7 +51,6 @@ object PerspectiveWarper {
             q.bl.x, q.bl.y
         )
 
-        // Build 8x9 augmented matrix for A * h = b (h[8] = 1)
         val a = Array(8) { FloatArray(9) }
         for (i in 0 until 4) {
             val x = src[i * 2]
@@ -65,7 +69,6 @@ object PerspectiveWarper {
             r2[6] = -v * x; r2[7] = -v * y; r2[8] = v
         }
 
-        // Gaussian elimination with partial pivoting
         for (col in 0 until 8) {
             var pivotRow = col
             var maxVal = abs(a[col][col])
@@ -195,16 +198,40 @@ object PerspectiveWarper {
         return Bitmap.createBitmap(dstPixels, dstW, dstH, Bitmap.Config.ARGB_8888)
     }
 
-    /** Applies clean document enhancement or adaptive B&W scan filter on a flattened Bitmap. */
+    /**
+     * Fits a full-frame Bitmap into an optional ISO A4 aspect container (no perspective corner warp)
+     * when the user disables auto-perspective crop but still wants uniform A4 formatting.
+     */
+    fun fitFullFrameA4(source: Bitmap, maxOutputSide: Int = 1600): Bitmap {
+        val fullQuad = DocumentQuad(
+            tl = PointF2(0f, 0f),
+            tr = PointF2(source.width.toFloat(), 0f),
+            br = PointF2(source.width.toFloat(), source.height.toFloat()),
+            bl = PointF2(0f, source.height.toFloat())
+        )
+        return warpQuad(source, fullQuad, maxOutputSide = maxOutputSide, forceA4 = true)
+    }
+
+    /** Applies document enhancement or CamScanner-style tone/illumination filter on a flattened Bitmap. */
     fun applyFilter(source: Bitmap, mode: ScanFilterMode): Bitmap {
         if (mode == ScanFilterMode.ORIGINAL) return source
         val w = source.width
         val h = source.height
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
+        val out = applyFilterPixels(pixels, w, h, mode)
+        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    }
 
-        val luma = IntArray(w * h)
-        for (i in pixels.indices) {
+    /** Pure-Kotlin ARGB pixel filter pipeline suitable for both Android Bitmaps and JVM unit tests. */
+    fun applyFilterPixels(pixels: IntArray, w: Int, h: Int, mode: ScanFilterMode): IntArray {
+        if (mode == ScanFilterMode.ORIGINAL || w <= 0 || h <= 0 || pixels.size < w * h) {
+            return pixels.copyOf()
+        }
+
+        val n = w * h
+        val luma = IntArray(n)
+        for (i in 0 until n) {
             val p = pixels[i]
             val r = (p ushr 16) and 0xFF
             val g = (p ushr 8) and 0xFF
@@ -212,83 +239,228 @@ object PerspectiveWarper {
             luma[i] = (77 * r + 150 * g + 29 * b) shr 8
         }
 
-        // Integral image for local illumination estimation (resilient to shadows across paper)
-        val stride = w + 1
-        val integral = LongArray(stride * (h + 1))
-        for (y in 0 until h) {
-            var rowSum = 0L
-            val yOff = y * w
-            val intRow = (y + 1) * stride
-            val prevIntRow = y * stride
-            for (x in 0 until w) {
-                rowSum += luma[yOff + x]
-                integral[intRow + x + 1] = integral[prevIntRow + x + 1] + rowSum
-            }
-        }
+        // 1/8-resolution paper background envelope to flatten book folds & uneven shadows cleanly
+        val bgGrid = estimatePaperBackgroundGrid(luma, w, h)
+        val gw = bgGrid.width
+        val gh = bgGrid.height
+        val bgData = bgGrid.values
 
-        val radius = max(12, min(w, h) / 28)
-        val out = IntArray(w * h)
+        // Optional crisp 3x3 unsharp luminance detail for SHARP_DOC
+        val sharpenedLuma = if (mode == ScanFilterMode.SHARP_DOC) computeUnsharpLuma(luma, w, h) else luma
+        val out = IntArray(n)
 
         for (y in 0 until h) {
-            val y0 = max(0, y - radius)
-            val y1 = min(h - 1, y + radius)
             val rowOff = y * w
+            val gyF = (y.toFloat() / max(1, h - 1)) * (gh - 1)
+            val gy0 = gyF.toInt().coerceIn(0, gh - 1)
+            val gy1 = min(gh - 1, gy0 + 1)
+            val ty = (gyF - gy0).coerceIn(0f, 1f)
+            val row0 = gy0 * gw
+            val row1 = gy1 * gw
+
             for (x in 0 until w) {
-                val x0 = max(0, x - radius)
-                val x1 = min(w - 1, x + radius)
-                val count = (x1 - x0 + 1) * (y1 - y0 + 1)
-                val sum = integral[(y1 + 1) * stride + (x1 + 1)] -
-                    integral[y0 * stride + (x1 + 1)] -
-                    integral[(y1 + 1) * stride + x0] +
-                    integral[y0 * stride + x0]
-                val localMean = (sum / count).toFloat().coerceAtLeast(16f)
+                val gxF = (x.toFloat() / max(1, w - 1)) * (gw - 1)
+                val gx0 = gxF.toInt().coerceIn(0, gw - 1)
+                val gx1 = min(gw - 1, gx0 + 1)
+                val tx = (gxF - gx0).coerceIn(0f, 1f)
+
+                val b00 = bgData[row0 + gx0]
+                val b10 = bgData[row0 + gx1]
+                val b01 = bgData[row1 + gx0]
+                val b11 = bgData[row1 + gx1]
+                val localPaperBg = ((b00 * (1f - tx) + b10 * tx) * (1f - ty) +
+                    (b01 * (1f - tx) + b11 * tx) * ty).coerceAtLeast(28f)
 
                 val idx = rowOff + x
                 val p = pixels[idx]
-                if (mode == ScanFilterMode.BLACK_WHITE) {
-                    val v = luma[idx].toFloat()
-                    // Bradley adaptive threshold with smooth soft transition near threshold
-                    val ratio = v / localMean
-                    val bw = when {
-                        ratio < 0.84f -> 20
-                        ratio > 0.96f -> 252
-                        else -> (20f + ((ratio - 0.84f) / 0.12f) * 232f).toInt()
-                    }
-                    out[idx] = (0xFF shl 24) or (bw shl 16) or (bw shl 8) or bw
-                } else {
-                    // ENHANCED: white-paper illumination normalization while keeping red stamps & blue ink vivid
-                    val r0 = (p ushr 16) and 0xFF
-                    val g0 = (p ushr 8) and 0xFF
-                    val b0 = p and 0xFF
-                    val gain = (242f / localMean).coerceIn(0.88f, 2.35f)
-                    var r = (r0 * gain).toInt().coerceIn(0, 255)
-                    var g = (g0 * gain).toInt().coerceIn(0, 255)
-                    var b = (b0 * gain).toInt().coerceIn(0, 255)
+                val r0 = (p ushr 16) and 0xFF
+                val g0 = (p ushr 8) and 0xFF
+                val b0 = p and 0xFF
 
-                    val maxC = max(r0, max(g0, b0))
-                    val minC = min(r0, min(g0, b0))
-                    val chroma = maxC - minC
-                    val lumaRatio = luma[idx] / localMean
-                    // Clean white paper push only on neutral background pixels; preserve colored stamps/signatures
-                    if (chroma < 22 && lumaRatio > 0.90f) {
-                        r = max(r, 248)
-                        g = max(g, 248)
-                        b = max(b, 248)
-                    } else if (r0 - max(g0, b0) > 22) {
-                        // Preserve vibrant red stamp ink
-                        r = max(r, (r0 * 1.18f).toInt()).coerceIn(0, 255)
-                        g = (g * 0.86f).toInt().coerceIn(0, 255)
-                        b = (b * 0.86f).toInt().coerceIn(0, 255)
-                    } else if (b0 - r0 > 20) {
-                        // Preserve crisp blue signature ink
-                        b = max(b, (b0 * 1.15f).toInt()).coerceIn(0, 255)
+                out[idx] = when (mode) {
+                    ScanFilterMode.ORIGINAL -> p
+
+                    ScanFilterMode.AUTO_CLEAN -> {
+                        // Balanced tone normalization: lifts dim corners subtly while keeping natural paper/photos
+                        val gain = (242f / localPaperBg).coerceIn(0.94f, 1.85f)
+                        val r = ((r0 * gain * 0.68f) + r0 * 0.32f).toInt().coerceIn(0, 255)
+                        val g = ((g0 * gain * 0.68f) + g0 * 0.32f).toInt().coerceIn(0, 255)
+                        val b = ((b0 * gain * 0.68f) + b0 * 0.32f).toInt().coerceIn(0, 255)
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                     }
-                    out[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+
+                    ScanFilterMode.ENHANCED -> {
+                        // Magic Color: flattens shadows, whitens paper background, boosts red stamps & blue ink
+                        val gain = (248f / localPaperBg).coerceIn(0.90f, 2.55f)
+                        var r = (r0 * gain).toInt().coerceIn(0, 255)
+                        var g = (g0 * gain).toInt().coerceIn(0, 255)
+                        var b = (b0 * gain).toInt().coerceIn(0, 255)
+
+                        val maxC = max(r0, max(g0, b0))
+                        val minC = min(r0, min(g0, b0))
+                        val chroma = maxC - minC
+                        val ratio = luma[idx] / localPaperBg
+
+                        if (chroma < 26 && ratio > 0.86f) {
+                            val whiteLift = ((ratio - 0.86f) / 0.14f).coerceIn(0f, 1f)
+                            val target = (232 + whiteLift * 22f).toInt().coerceAtMost(254)
+                            r = max(r, target)
+                            g = max(g, target)
+                            b = max(b, target)
+                        } else if (ratio < 0.72f && chroma < 28) {
+                            // Deepen dark printed text cleanly
+                            r = (r * 0.76f).toInt().coerceIn(0, 255)
+                            g = (g * 0.76f).toInt().coerceIn(0, 255)
+                            b = (b * 0.76f).toInt().coerceIn(0, 255)
+                        } else if (r0 - max(g0, b0) > 20) {
+                            r = max(r, (r0 * 1.20f).toInt()).coerceIn(0, 255)
+                            g = (g * 0.84f).toInt().coerceIn(0, 255)
+                            b = (b * 0.84f).toInt().coerceIn(0, 255)
+                        } else if (b0 - r0 > 18) {
+                            b = max(b, (b0 * 1.16f).toInt()).coerceIn(0, 255)
+                        }
+                        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+
+                    ScanFilterMode.SHARP_DOC -> {
+                        // Crisp high-clarity scan: flattened illumination + S-curve contrast + edge sharpening
+                        val sharpVal = sharpenedLuma[idx].toFloat()
+                        val normRatio = (sharpVal / localPaperBg).coerceIn(0f, 1.35f)
+                        val detailScale = if (luma[idx] > 4) (sharpVal / luma[idx]).coerceIn(0.65f, 1.45f) else 1f
+                        val gain = (250f / localPaperBg).coerceIn(0.92f, 2.75f) * detailScale
+
+                        val chroma = max(r0, max(g0, b0)) - min(r0, min(g0, b0))
+                        if (chroma < 24 && normRatio > 0.84f) {
+                            (0xFF shl 24) or (252 shl 16) or (252 shl 8) or 252
+                        } else if (chroma < 26 && normRatio < 0.74f) {
+                            val ink = ((normRatio / 0.74f) * 76f).toInt().coerceIn(10, 88)
+                            (0xFF shl 24) or (ink shl 16) or (ink shl 8) or ink
+                        } else {
+                            val r = (r0 * gain).toInt().coerceIn(0, 255)
+                            val g = (g0 * gain).toInt().coerceIn(0, 255)
+                            val b = (b0 * gain).toInt().coerceIn(0, 255)
+                            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+
+                    ScanFilterMode.GRAYSCALE -> {
+                        val ratio = (luma[idx] / localPaperBg).coerceIn(0f, 1.25f)
+                        val gray = when {
+                            ratio >= 0.90f -> 248
+                            ratio <= 0.20f -> 18
+                            else -> (((ratio - 0.20f) / 0.70f) * 230f + 18f).toInt().coerceIn(18, 248)
+                        }
+                        (0xFF shl 24) or (gray shl 16) or (gray shl 8) or gray
+                    }
+
+                    ScanFilterMode.BLACK_WHITE -> {
+                        val ratio = luma[idx] / localPaperBg
+                        val bw = when {
+                            ratio < 0.78f -> 16
+                            ratio > 0.89f -> 254
+                            else -> (16f + ((ratio - 0.78f) / 0.11f) * 238f).toInt().coerceIn(16, 254)
+                        }
+                        (0xFF shl 24) or (bw shl 16) or (bw shl 8) or bw
+                    }
                 }
             }
         }
+        return out
+    }
 
-        return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+    private class CoarseGrid(val width: Int, val height: Int, val values: FloatArray)
+
+    private fun estimatePaperBackgroundGrid(luma: IntArray, w: Int, h: Int): CoarseGrid {
+        val step = max(4, min(w, h) / 64).coerceAtMost(12)
+        val gw = max(4, (w + step - 1) / step)
+        val gh = max(4, (h + step - 1) / step)
+        val base = FloatArray(gw * gh)
+
+        // Pick bright percentile representative per block so text strokes inside a block never pull background down
+        for (gy in 0 until gh) {
+            val yStart = min(h - 1, gy * step)
+            val yEnd = min(h, yStart + step)
+            for (gx in 0 until gw) {
+                val xStart = min(w - 1, gx * step)
+                val xEnd = min(w, xStart + step)
+                var maxVal = 0
+                var sumTop = 0
+                var count = 0
+                for (yy in yStart until yEnd step 2) {
+                    val rOff = yy * w
+                    for (xx in xStart until xEnd step 2) {
+                        val v = luma[rOff + xx]
+                        if (v > maxVal) maxVal = v
+                        sumTop += v
+                        count++
+                    }
+                }
+                val mean = if (count > 0) sumTop.toFloat() / count else maxVal.toFloat()
+                base[gy * gw + gx] = maxVal * 0.72f + mean * 0.28f
+            }
+        }
+
+        // 2 passes of 3x3 morphological max dilation followed by 2 smoothing passes for shadow envelopes
+        var dilated = base
+        repeat(2) {
+            val next = FloatArray(gw * gh)
+            for (gy in 0 until gh) {
+                for (gx in 0 until gw) {
+                    var best = dilated[gy * gw + gx]
+                    for (dy in -1..1) {
+                        val yy = (gy + dy).coerceIn(0, gh - 1)
+                        val rOff = yy * gw
+                        for (dx in -1..1) {
+                            val xx = (gx + dx).coerceIn(0, gw - 1)
+                            if (dilated[rOff + xx] > best) best = dilated[rOff + xx]
+                        }
+                    }
+                    next[gy * gw + gx] = best
+                }
+            }
+            dilated = next
+        }
+
+        repeat(2) {
+            val smoothed = FloatArray(gw * gh)
+            for (gy in 0 until gh) {
+                for (gx in 0 until gw) {
+                    var sum = 0f
+                    var cnt = 0
+                    for (dy in -1..1) {
+                        val yy = (gy + dy).coerceIn(0, gh - 1)
+                        val rOff = yy * gw
+                        for (dx in -1..1) {
+                            val xx = (gx + dx).coerceIn(0, gw - 1)
+                            sum += dilated[rOff + xx]
+                            cnt++
+                        }
+                    }
+                    smoothed[gy * gw + gx] = sum / cnt
+                }
+            }
+            dilated = smoothed
+        }
+        return CoarseGrid(gw, gh, dilated)
+    }
+
+    private fun computeUnsharpLuma(luma: IntArray, w: Int, h: Int): IntArray {
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            val ym = max(0, y - 1) * w
+            val y0 = y * w
+            val yp = min(h - 1, y + 1) * w
+            for (x in 0 until w) {
+                val xm = max(0, x - 1)
+                val xp = min(w - 1, x + 1)
+                val blur = (luma[ym + xm] + luma[ym + x] + luma[ym + xp] +
+                    luma[y0 + xm] + luma[y0 + x] + luma[y0 + xp] +
+                    luma[yp + xm] + luma[yp + x] + luma[yp + xp]) / 9f
+                val center = luma[y0 + x]
+                out[y0 + x] = (center + (center - blur) * 0.72f).roundToInt().coerceIn(0, 255)
+            }
+        }
+        return out
     }
 
     private fun bilerpArgb(c00: Int, c10: Int, c01: Int, c11: Int, tx: Float, ty: Float): Int {

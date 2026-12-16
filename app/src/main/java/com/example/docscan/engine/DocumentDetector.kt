@@ -110,7 +110,7 @@ class DocumentDetector(
 
         downsampleBox(y, width, height, rowStride, pixelStride, ws, scale)
         gaussianSmooth3x3(ws.gray, ws.smooth, w, h)
-        if (validChroma && u != null && v != null) {
+        if (validChroma) {
             downsampleChroma(u, v, width, height, uvRowStride, uvPixelStride, ws, scale)
             gaussianSmooth3x3(ws.uRaw, ws.uSmooth, w, h)
             gaussianSmooth3x3(ws.vRaw, ws.vSmooth, w, h)
@@ -136,18 +136,16 @@ class DocumentDetector(
         // Strategy A: Connected components + rotation-invariant 4-vertex hull simplification.
         collectComponentCandidates(ws, candidates)
 
-        // Strategy B: Step-filtered orientation clustering (rejects interior book spines & ruled lines).
+        // Strategy B: Step-filtered orientation clustering (global + center-weighted for overlapping sheets).
         collectOrientationCandidates(ws, globalLow, candidates)
 
         // Strategy C: Perspective quadrant line fitting when component/orientation yield few candidates.
-        if (candidates.size < 3) {
+        if (candidates.size < 6) {
             collectPerspectiveQuadrantCandidates(ws, globalLow, candidates)
         }
 
-        // Strategy D: Center-outward ray casting (fallback for occluded/glare-washed boundaries).
-        if (candidates.size < 4) {
-            collectCenterRayCandidates(ws, globalLow, candidates)
-        }
+        // Strategy D: Center-outward ray casting (always runs to isolate topmost centered sheet over clutter).
+        collectCenterRayCandidates(ws, globalLow, candidates)
 
         if (candidates.isEmpty()) return null
 
@@ -157,11 +155,16 @@ class DocumentDetector(
         val deduped = deduplicateProposals(candidates, min(w, h) * 0.02f)
             .sortedByDescending { cand ->
                 val ratio = cand.area() / frameArea
-                val fillWeight = if (ratio > 0.85f) 0.40f else ratio.coerceAtMost(0.80f)
+                val fillWeight = when {
+                    ratio > 0.85f -> 0.35f
+                    ratio in 0.18f..0.72f -> 0.55f + (1f - abs(ratio - 0.42f) / 0.35f) * 0.25f
+                    else -> ratio.coerceAtMost(0.75f)
+                }
+                val centerBias = computeCenterPriority(cand, w, h) * 0.26f
                 val trackBoost = if (prevSmall != null && cand.maxCornerDistance(prevSmall) < min(w, h) * 0.14f) 0.35f else 0f
-                fillWeight + trackBoost
+                fillWeight + centerBias + trackBoost
             }
-            .take(16)
+            .take(24)
 
         for (proposal in deduped) {
             val ransacQuad = fitQuadByRansacSides(proposal, ws, globalLow) ?: proposal
@@ -658,10 +661,17 @@ class DocumentDetector(
         val w = ws.w
         val h = ws.h
         val angleHist = ws.angleHist
+        val centerAngleHist = FloatArray(36)
         java.util.Arrays.fill(angleHist, 0f)
+
+        val cxMin = (w * 0.16f).toInt()
+        val cxMax = (w * 0.84f).toInt()
+        val cyMin = (h * 0.16f).toInt()
+        val cyMax = (h * 0.84f).toInt()
 
         for (y in 5 until h - 5 step 2) {
             val row = y * w
+            val inCy = y in cyMin..cyMax
             for (x in 5 until w - 5 step 2) {
                 val i = row + x
                 if (ws.edgeState[i] != 2.toByte()) continue
@@ -680,43 +690,65 @@ class DocumentDetector(
                 if (deg < 0f) deg += 180f
                 if (deg >= 180f) deg -= 180f
                 val bin = (deg / 5f).toInt().coerceIn(0, 35)
-                angleHist[bin] += m * (0.4f + (stepDiff / 45f).coerceAtMost(1.6f))
+                val wVal = m * (0.4f + (stepDiff / 45f).coerceAtMost(1.6f))
+                angleHist[bin] += wVal
+                if (inCy && x in cxMin..cxMax) {
+                    centerAngleHist[bin] += wVal
+                }
             }
         }
 
-        val smoothHist = FloatArray(36) { b ->
+        val smoothGlobal = FloatArray(36) { b ->
             angleHist[(b + 35) % 36] * 0.25f + angleHist[b] * 0.5f + angleHist[(b + 1) % 36] * 0.25f
         }
+        val smoothCenter = FloatArray(36) { b ->
+            centerAngleHist[(b + 35) % 36] * 0.25f + centerAngleHist[b] * 0.5f + centerAngleHist[(b + 1) % 36] * 0.25f
+        }
+
+        val orientationPairs = ArrayList<Pair<Int, Int>>(2)
+        pickOrthogonalPeakPair(smoothGlobal)?.let { orientationPairs.add(it) }
+        pickOrthogonalPeakPair(smoothCenter)?.let { cPair ->
+            val exists = orientationPairs.any { gPair ->
+                val d1 = min(abs(gPair.first - cPair.first), 36 - abs(gPair.first - cPair.first))
+                val d2 = min(abs(gPair.first - cPair.second), 36 - abs(gPair.first - cPair.second))
+                min(d1, d2) < 3
+            }
+            if (!exists) orientationPairs.add(cPair)
+        }
+
+        for ((peak1, peak2) in orientationPairs) {
+            val theta1 = (peak1 * 5f + 2.5f) * (PI.toFloat() / 180f)
+            val theta2 = (peak2 * 5f + 2.5f) * (PI.toFloat() / 180f)
+            val pairs1 = extractParallelLinePairs(ws, theta1, globalLow)
+            val pairs2 = extractParallelLinePairs(ws, theta2, globalLow)
+            for ((lTop, lBot) in pairs1) {
+                for ((lLeft, lRight) in pairs2) {
+                    val p0 = intersectLines(lTop, lLeft) ?: continue
+                    val p1 = intersectLines(lTop, lRight) ?: continue
+                    val p2 = intersectLines(lBot, lRight) ?: continue
+                    val p3 = intersectLines(lBot, lLeft) ?: continue
+                    val quad = DocumentQuad(p0, p1, p2, p3).normalizedOrder()
+                    if (quad.isValid(w, h)) out.add(quad)
+                }
+            }
+        }
+    }
+
+    private fun pickOrthogonalPeakPair(hist: FloatArray): Pair<Int, Int>? {
         var peak1 = 0
-        for (b in 1 until 36) if (smoothHist[b] > smoothHist[peak1]) peak1 = b
-        if (smoothHist[peak1] <= 0f) return
+        for (b in 1 until 36) if (hist[b] > hist[peak1]) peak1 = b
+        if (hist[peak1] <= 0f) return null
 
         var peak2 = -1
         var bestPartner = 0f
         for (b in 0 until 36) {
             val diffBins = min(abs(b - peak1), 36 - abs(b - peak1))
-            if (diffBins in 13..23 && smoothHist[b] > bestPartner) {
-                bestPartner = smoothHist[b]
+            if (diffBins in 13..23 && hist[b] > bestPartner) {
+                bestPartner = hist[b]
                 peak2 = b
             }
         }
-        if (peak2 < 0) return
-
-        val theta1 = (peak1 * 5f + 2.5f) * (PI.toFloat() / 180f)
-        val theta2 = (peak2 * 5f + 2.5f) * (PI.toFloat() / 180f)
-
-        val lines1 = extractParallelLinePair(ws, theta1, globalLow) ?: return
-        val lines2 = extractParallelLinePair(ws, theta2, globalLow) ?: return
-
-        val (lTop, lBot) = lines1
-        val (lLeft, lRight) = lines2
-        val p0 = intersectLines(lTop, lLeft) ?: return
-        val p1 = intersectLines(lTop, lRight) ?: return
-        val p2 = intersectLines(lBot, lRight) ?: return
-        val p3 = intersectLines(lBot, lLeft) ?: return
-
-        val quad = DocumentQuad(p0, p1, p2, p3).normalizedOrder()
-        if (quad.isValid(w, h)) out.add(quad)
+        return if (peak2 >= 0) peak1 to peak2 else null
     }
 
     /**
@@ -785,16 +817,17 @@ class DocumentDetector(
         if (quad.isValid(w, h)) out.add(quad)
     }
 
-    private fun extractParallelLinePair(
+    private fun extractParallelLinePairs(
         ws: Workspace,
         theta: Float,
         minMag: Float
-    ): Pair<Line2D, Line2D>? {
+    ): List<Pair<Line2D, Line2D>> {
         val w = ws.w
         val h = ws.h
         val nx = -sin(theta)
         val ny = cos(theta)
         val maxProj = hypot(w.toFloat(), h.toFloat())
+        val centerD = (w * 0.5f) * nx + (h * 0.5f) * ny
         val bins = 96
         val projHist = FloatArray(bins)
         val projSignSum = FloatArray(bins)
@@ -844,11 +877,11 @@ class DocumentDetector(
             val suppress = 1
             for (k in max(0, bestB - suppress)..min(bins - 1, bestB + suppress)) used[k] = true
         }
-        if (peaks.size < 2) return null
+        if (peaks.size < 2) return emptyList()
 
-        // Pair peaks separated by >= minSepBins, preferring opposite boundary polarity and wider span.
-        var bestPair: Pair<ProjPeak, ProjPeak>? = null
-        var bestPairScore = 0f
+        // Rank peak pairs separated by >= minSepBins, rewarding opposite polarity and center bracketing.
+        data class ScoredPair(val a: ProjPeak, val b: ProjPeak, val score: Float)
+        val scoredPairs = ArrayList<ScoredPair>(15)
         for (i in peaks.indices) {
             for (j in i + 1 until peaks.size) {
                 val pA = peaks[i]
@@ -856,19 +889,24 @@ class DocumentDetector(
                 val binGap = abs(pA.bin - pB.bin)
                 if (binGap < minSepBins) continue
                 val polarityBonus = if (pA.stepSign * pB.stepSign < 0f) 1.35f else 0.75f
-                val spanBonus = 1f + (binGap.toFloat() / bins) * 0.45f
-                val pairScore = (pA.score + pB.score) * polarityBonus * spanBonus
-                if (pairScore > bestPairScore) {
-                    bestPairScore = pairScore
-                    bestPair = pA to pB
-                }
+                val spanBonus = 1f + (binGap.toFloat() / bins) * 0.35f
+                val loD = min(pA.d, pB.d)
+                val hiD = max(pA.d, pB.d)
+                val bracketsCenter = if (centerD in loD..hiD) 1.22f else 0.85f
+                val pairScore = (pA.score + pB.score) * polarityBonus * spanBonus * bracketsCenter
+                scoredPairs.add(ScoredPair(pA, pB, pairScore))
             }
         }
-        val (p1, p2) = bestPair ?: return null
+        if (scoredPairs.isEmpty()) return emptyList()
+
         val band = max(6f, maxProj * 0.035f)
-        val l1 = fitLineNearProjection(ws, nx, ny, p1.d, band, minMag) ?: Line2D(nx, ny, -p1.d)
-        val l2 = fitLineNearProjection(ws, nx, ny, p2.d, band, minMag) ?: Line2D(nx, ny, -p2.d)
-        return l1 to l2
+        return scoredPairs.sortedByDescending { it.score }
+            .take(2)
+            .map { pair ->
+                val l1 = fitLineNearProjection(ws, nx, ny, pair.a.d, band, minMag) ?: Line2D(nx, ny, -pair.a.d)
+                val l2 = fitLineNearProjection(ws, nx, ny, pair.b.d, band, minMag) ?: Line2D(nx, ny, -pair.b.d)
+                l1 to l2
+            }
     }
 
     private fun fitLineNearProjection(
@@ -901,7 +939,10 @@ class DocumentDetector(
         return if (pts.size >= 8) fitWeightedLineRansac(pts, null) else null
     }
 
-    /** Strategy D: Center-outward ray casting using luma + chroma contrast against the interior seed. */
+    /**
+     * Strategy D: Center-outward ray casting emitting BOTH the first layer surface boundary
+     * (isolating the topmost sheet on overlapping messy stacks) and strongest contrast boundary.
+     */
     private fun collectCenterRayCandidates(
         ws: Workspace,
         globalLow: Float,
@@ -909,19 +950,22 @@ class DocumentDetector(
     ) {
         val w = ws.w
         val h = ws.h
-        val seeds = arrayOf(0.50f to 0.50f, 0.36f to 0.50f, 0.64f to 0.50f)
-        val rayCount = 64
-        val xs = IntArray(rayCount)
-        val ys = IntArray(rayCount)
+        val seeds = arrayOf(0.50f to 0.50f, 0.42f to 0.50f, 0.58f to 0.50f)
+        val rayCount = 48
+        val bestXs = IntArray(rayCount)
+        val bestYs = IntArray(rayCount)
+        val firstXs = IntArray(rayCount)
+        val firstYs = IntArray(rayCount)
         val hullIdx = IntArray(rayCount)
 
-        for ((sxFrac, syFrac) in seeds) {
-            val sx = w * sxFrac
-            val sy = h * syFrac
+        for ((seedIdx, seedPair) in seeds.withIndex()) {
+            val sx = w * seedPair.first
+            val sy = h * seedPair.second
             val seedY = sampleSmooth(ws, sx, sy)
             val seedU = if (ws.hasChroma) sampleU(ws, sx, sy) else 0f
             val seedV = if (ws.hasChroma) sampleV(ws, sx, sy) else 0f
-            var hitCount = 0
+            var bestHitCount = 0
+            var firstHitCount = 0
 
             for (r in 0 until rayCount) {
                 val angle = (r.toFloat() / rayCount) * (2f * PI.toFloat())
@@ -932,7 +976,14 @@ class DocumentDetector(
                 var bestX = -1
                 var bestY = -1
                 var bestScore = 0f
-                var step = 12f
+
+                var firstX = -1
+                var firstY = -1
+                var firstScore = 0f
+                var firstConfirmDist = Float.POSITIVE_INFINITY
+
+                val minFirstHitDist = min(w, h) * 0.14f
+                var step = 10f
                 while (step < maxDist) {
                     val px = (sx + dx * step).roundToInt()
                     val py = (sy + dy * step).roundToInt()
@@ -940,29 +991,45 @@ class DocumentDetector(
 
                     val idx = py * w + px
                     val m = ws.mag[idx]
-                    if (m >= globalLow * 0.85f) {
+                    if (m >= globalLow * 0.80f) {
                         val align = abs(ws.gx[idx] * dx + ws.gy[idx] * dy) / m
-                        if (align >= 0.70f) {
+                        if (align >= 0.68f) {
                             val inX = px - dx * 5f
                             val inY = py - dy * 5f
                             val outX = px + dx * 5f
                             val outY = py + dy * 5f
+                            val farOutX = px + dx * 10f
+                            val farOutY = py + dy * 10f
                             val contrast = perceptualStepContrast(ws, inX, inY, outX, outY)
+                            val farContrast = if (farOutX in 1f..(w - 2f) && farOutY in 1f..(h - 2f)) {
+                                perceptualStepContrast(ws, inX, inY, farOutX, farOutY)
+                            } else {
+                                contrast
+                            }
                             val matchesSeed = if (ws.hasChroma) {
-                                val dSeed = hypot(
+                                hypot(
                                     sampleSmooth(ws, inX, inY) - seedY,
                                     1.45f * hypot(sampleU(ws, inX, inY) - seedU, sampleV(ws, inX, inY) - seedV)
-                                )
-                                dSeed < 52f
+                                ) < 52f
                             } else {
                                 abs(sampleSmooth(ws, inX, inY) - seedY) < 42f
                             }
-                            if (contrast >= 12f && matchesSeed) {
+                            if (contrast >= 11f && farContrast >= 10f && matchesSeed) {
                                 val score = m + contrast * 2f
                                 if (score > bestScore) {
                                     bestScore = score
                                     bestX = px
                                     bestY = py
+                                }
+                                if (seedIdx == 0 && step >= minFirstHitDist) {
+                                    if (firstConfirmDist.isInfinite()) {
+                                        firstConfirmDist = step
+                                    }
+                                    if (step <= firstConfirmDist + 5f && score > firstScore) {
+                                        firstScore = score
+                                        firstX = px
+                                        firstY = py
+                                    }
                                 }
                             }
                         }
@@ -971,15 +1038,27 @@ class DocumentDetector(
                 }
 
                 if (bestX >= 0) {
-                    xs[hitCount] = bestX
-                    ys[hitCount] = bestY
-                    hitCount++
+                    bestXs[bestHitCount] = bestX
+                    bestYs[bestHitCount] = bestY
+                    bestHitCount++
+                }
+                if (firstX >= 0) {
+                    firstXs[firstHitCount] = firstX
+                    firstYs[firstHitCount] = firstY
+                    firstHitCount++
                 }
             }
 
-            if (hitCount >= 16) {
-                val hullSize = convexHullPrimitive(xs, ys, hitCount, hullIdx, ws.order)
-                simplifyHullToQuad(xs, ys, hullIdx, hullSize)?.let { q ->
+            if (bestHitCount >= 16) {
+                val hullSize = convexHullPrimitive(bestXs, bestYs, bestHitCount, hullIdx, ws.order)
+                simplifyHullToQuad(bestXs, bestYs, hullIdx, hullSize)?.let { q ->
+                    val norm = q.normalizedOrder()
+                    if (norm.isValid(w, h)) out.add(norm)
+                }
+            }
+            if (seedIdx == 0 && firstHitCount >= 16) {
+                val hullSize = convexHullPrimitive(firstXs, firstYs, firstHitCount, hullIdx, ws.order)
+                simplifyHullToQuad(firstXs, firstYs, hullIdx, hullSize)?.let { q ->
                     val norm = q.normalizedOrder()
                     if (norm.isValid(w, h)) out.add(norm)
                 }
@@ -1556,7 +1635,7 @@ class DocumentDetector(
         // Core interior grid & periodic transition check: rejects 2D keyboards/tiles without blocking single inner printed borders!
         if (isRepeating2dGridClutter(quad, ws)) return null
 
-        val innerUniformityBonus = if (innerSampleCount >= 16) {
+        val rimUniformity = if (innerSampleCount >= 16) {
             innerSamples.sort(0, innerSampleCount)
             val medianInner = innerSamples[innerSampleCount / 2]
             var madSum = 0f
@@ -1566,6 +1645,8 @@ class DocumentDetector(
         } else {
             0.5f
         }
+        val sheetPurity = computeInteriorSheetPurity(quad, ws)
+        val foregroundPurityScore = rimUniformity * 0.45f + sheetPurity * 0.55f
 
         val geometryScore = computeGeometryScore(quad)
         val areaRatio = quad.area() / (w.toFloat() * h.toFloat())
@@ -1574,6 +1655,12 @@ class DocumentDetector(
             areaRatio > 0.85f -> ((1f - areaRatio) / 0.15f).coerceIn(0.35f, 0.85f)
             else -> 0.82f + 0.18f * (1f - abs(areaRatio - 0.45f) / 0.40f)
         }.coerceIn(0f, 1f)
+
+        val centerScore = if (avgContinuity >= 0.45f && scoresObj.minScore() >= 0.30f && meanAbsPercDiff >= 14f) {
+            computeCenterPriority(quad, w, h)
+        } else {
+            0f
+        }
 
         val temporalBonus = if (prevSmall != null) {
             val diag = hypot(quad.tr.x - quad.bl.x, quad.tr.y - quad.bl.y).coerceAtLeast(1f)
@@ -1584,16 +1671,92 @@ class DocumentDetector(
         }
 
         val totalScore = (
-            scoresObj.average() * 0.42f +
-                scoresObj.minScore() * 0.17f +
-                avgBorderDiff * 0.14f +
+            scoresObj.average() * 0.38f +
+                scoresObj.minScore() * 0.16f +
+                avgBorderDiff * 0.13f +
                 geometryScore * 0.12f +
-                innerUniformityBonus * 0.07f +
+                foregroundPurityScore * 0.08f +
                 areaScore * 0.06f +
+                centerScore * 0.05f +
                 temporalBonus
             ).coerceIn(0f, 1f)
 
         return quad.copy(confidence = totalScore, sideScores = scoresObj)
+    }
+
+    /**
+     * Checks whether the interior [0.20..0.80] represents one continuous sheet surface rather than
+     * a composite of overlapping papers/desk wedges. Samples a 3-point local envelope per cell
+     * so thin printed text lines on the sheet never reduce purity.
+     */
+    private fun computeInteriorSheetPurity(quad: DocumentQuad, ws: Workspace): Float {
+        val cx = (quad.tl.x + quad.tr.x + quad.br.x + quad.bl.x) * 0.25f
+        val cy = (quad.tl.y + quad.tr.y + quad.br.y + quad.bl.y) * 0.25f
+        // Center tone envelope across 3x3 micro-cross around quad centroid
+        var coreY = sampleSmooth(ws, cx, cy)
+        var coreU = if (ws.hasChroma) sampleU(ws, cx, cy) else 0f
+        var coreV = if (ws.hasChroma) sampleV(ws, cx, cy) else 0f
+        val centerOffsets = floatArrayOf(-3f, 0f, 3f)
+        val cYs = FloatArray(3)
+        for (i in 0 until 3) cYs[i] = sampleSmooth(ws, cx + centerOffsets[i], cy)
+        cYs.sort()
+        coreY = cYs[1]
+
+        var matched = 0
+        var total = 0
+        for (gy in 0 until 5) {
+            val ty = 0.20f + gy * 0.15f
+            val lx = quad.tl.x + (quad.bl.x - quad.tl.x) * ty
+            val ly = quad.tl.y + (quad.bl.y - quad.tl.y) * ty
+            val rx = quad.tr.x + (quad.br.x - quad.tr.x) * ty
+            val ry = quad.tr.y + (quad.br.y - quad.tr.y) * ty
+            for (gx in 0 until 5) {
+                val tx = 0.20f + gx * 0.15f
+                val px = lx + (rx - lx) * tx
+                val py = ly + (ry - ly) * tx
+
+                var bestDiff = Float.POSITIVE_INFINITY
+                for (ox in -2..2 step 2) {
+                    val sx = px + ox
+                    val sy = py + ox
+                    val dY = abs(sampleSmooth(ws, sx, sy) - coreY)
+                    val diff = if (ws.hasChroma) {
+                        val dC = hypot(sampleU(ws, sx, sy) - coreU, sampleV(ws, sx, sy) - coreV)
+                        hypot(dY, 1.45f * dC)
+                    } else {
+                        dY
+                    }
+                    if (diff < bestDiff) bestDiff = diff
+                }
+                if (bestDiff <= 34f) matched++
+                total++
+            }
+        }
+        return if (total > 0) (matched.toFloat() / total).coerceIn(0f, 1f) else 0.5f
+    }
+
+    private fun computeCenterPriority(quad: DocumentQuad, w: Int, h: Int): Float {
+        val fx = w * 0.5f
+        val fy = h * 0.5f
+        val qcx = (quad.tl.x + quad.tr.x + quad.br.x + quad.bl.x) * 0.25f
+        val qcy = (quad.tl.y + quad.tr.y + quad.br.y + quad.bl.y) * 0.25f
+        val distNorm = hypot((qcx - fx) / w.coerceAtLeast(1), (qcy - fy) / h.coerceAtLeast(1))
+        val proximity = (1f - distNorm * 2.0f).coerceIn(0f, 0.72f)
+        val containsCenter = pointInsideQuad(fx, fy, quad)
+        return (proximity + if (containsCenter) 0.28f else 0f).coerceIn(0f, 1f)
+    }
+
+    private fun pointInsideQuad(px: Float, py: Float, quad: DocumentQuad): Boolean {
+        val pts = quad.points()
+        var pos = 0
+        var neg = 0
+        for (i in 0 until 4) {
+            val a = pts[i]
+            val b = pts[(i + 1) and 3]
+            val cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+            if (cross >= 0f) pos++ else neg++
+        }
+        return pos == 4 || neg == 4
     }
 
     /**
@@ -1659,6 +1822,49 @@ class DocumentDetector(
         }
         if (hReversalAvg >= 6f && vReversalAvg >= 5f && dirBalance > 0.50f) {
             return true
+        }
+
+        // Reject small rectangular sub-patches (e.g. a 2x3 cluster of keys/tiles) embedded inside a
+        // larger periodic 2D grid background without flagging actual documents on tiled desks.
+        val areaRatio = quad.area() / (w.toFloat() * h.toFloat())
+        if (areaRatio < 0.28f && dirBalance > 0.48f) {
+            val qcx = (quad.tl.x + quad.tr.x + quad.br.x + quad.bl.x) * 0.25f
+            val qcy = (quad.tl.y + quad.tr.y + quad.br.y + quad.bl.y) * 0.25f
+            fun expandPt(p: PointF2): PointF2 = PointF2(
+                (qcx + (p.x - qcx) * 2.1f).coerceIn(3f, (w - 4).toFloat()),
+                (qcy + (p.y - qcy) * 2.1f).coerceIn(3f, (h - 4).toFloat())
+            )
+            val eTl = expandPt(quad.tl)
+            val eTr = expandPt(quad.tr)
+            val eBr = expandPt(quad.br)
+            val eBl = expandPt(quad.bl)
+            var hExp = 0f
+            var vExp = 0f
+            for (k in 0 until 5) {
+                val ty = 0.20f + k * 0.15f
+                hExp += countScanlineReversals(
+                    ws,
+                    eTl.x + (eBl.x - eTl.x) * ty,
+                    eTl.y + (eBl.y - eTl.y) * ty,
+                    eTr.x + (eBr.x - eTr.x) * ty,
+                    eTr.y + (eBr.y - eTr.y) * ty,
+                    steps = 48
+                )
+                val tx = 0.20f + k * 0.15f
+                vExp += countScanlineReversals(
+                    ws,
+                    eTl.x + (eTr.x - eTl.x) * tx,
+                    eTl.y + (eTr.y - eTl.y) * tx,
+                    eBl.x + (eBr.x - eBl.x) * tx,
+                    eBl.y + (eBr.y - eBl.y) * tx,
+                    steps = 48
+                )
+            }
+            hExp /= 5f
+            vExp /= 5f
+            if (hExp >= 6f && vExp >= 5f) {
+                return true
+            }
         }
         return false
     }
@@ -1742,12 +1948,15 @@ class DocumentDetector(
         val wAvg = (lens[0] + lens[2]) * 0.5f
         val hAvg = (lens[1] + lens[3]) * 0.5f
         val aspect = max(wAvg, hAvg) / min(wAvg, hAvg).coerceAtLeast(1f)
+        // ISO A4 aspect (~1.414) in portrait OR landscape scores highest; tapers smoothly for cards/strips.
         val aspectScore = when {
-            aspect <= 1.85f -> 1f
-            aspect >= 3.5f -> 0.2f
-            else -> 1f - ((aspect - 1.85f) / 1.65f) * 0.8f
+            aspect in 1.18f..1.68f -> 1f - abs(aspect - 1.414f) * 0.18f
+            aspect < 1.18f -> (0.84f + (aspect - 1f).coerceAtLeast(0f) * 0.62f).coerceIn(0.84f, 0.96f)
+            aspect <= 2.10f -> 0.95f - ((aspect - 1.68f) / 0.42f) * 0.25f
+            aspect >= 3.50f -> 0.20f
+            else -> 0.70f - ((aspect - 2.10f) / 1.40f) * 0.50f
         }
-        return (orthogonality * 0.45f + symmetry * 0.35f + aspectScore * 0.20f).coerceIn(0f, 1f)
+        return (orthogonality * 0.42f + symmetry * 0.33f + aspectScore * 0.25f).coerceIn(0f, 1f)
     }
 
     private fun sampleSmooth(ws: Workspace, fx: Float, fy: Float): Float {

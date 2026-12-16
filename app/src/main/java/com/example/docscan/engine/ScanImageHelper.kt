@@ -8,6 +8,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -25,7 +26,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Image conversion and zero-permission MediaStore / FileProvider helpers for captured scans.
+ * Image conversion, EXIF-aware scaling, disk-backed multi-page PDF streaming, and zero-permission
+ * MediaStore / FileProvider helpers for captured and batch-imported scans.
  */
 object ScanImageHelper {
 
@@ -92,24 +94,50 @@ object ScanImageHelper {
     }
 
     fun decodeUriScaled(context: Context, uri: Uri, maxDim: Int = 1440): Bitmap? {
+        val orientation = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, boundsOpts)
         }
         val rawMax = max(boundsOpts.outWidth, boundsOpts.outHeight)
+        if (rawMax <= 0) return null
         val sampleSize = computeInSampleSize(rawMax, maxDim)
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
         } ?: return null
 
+        val rotDeg = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
         val scale = minOf(1f, maxDim.toFloat() / max(decoded.width, decoded.height))
-        if (scale >= 0.99f) return decoded
-        val bw = max(32, (decoded.width * scale).roundToInt())
-        val bh = max(32, (decoded.height * scale).roundToInt())
-        val scaled = Bitmap.createScaledBitmap(decoded, bw, bh, true)
-        if (scaled !== decoded) decoded.recycle()
-        return scaled
+        if (rotDeg == 0f && scale >= 0.99f) return decoded
+
+        val matrix = Matrix().apply {
+            if (rotDeg != 0f) postRotate(rotDeg)
+            if (scale < 0.99f) postScale(scale, scale)
+        }
+        val transformed = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (transformed !== decoded) decoded.recycle()
+        return transformed
+    }
+
+    fun rotateBitmap(bmp: Bitmap, degrees: Int): Bitmap {
+        val norm = ((degrees % 360) + 360) % 360
+        if (norm == 0) return bmp
+        val matrix = Matrix().apply { postRotate(norm.toFloat()) }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
     }
 
     fun imageProxyToBitmap(image: ImageProxy, maxDim: Int = 1440): Bitmap? {
@@ -147,7 +175,7 @@ object ScanImageHelper {
 
     /**
      * Saves the scanned bitmap to Pictures/DocScan via MediaStore on Android 10+ (zero permissions),
-     * or app-private scans folder on Android 7..9. Returns a display label on success.
+     * or app-private scans folder on Android 7..9.
      */
     fun saveScan(context: Context, bmp: Bitmap): Boolean {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -202,6 +230,36 @@ object ScanImageHelper {
     }
 
     /**
+     * Streams disk-cached image files into a multi-page PDF one page at a time so large unlimited
+     * batches (e.g., 50+ photos) never exceed heap memory limits.
+     */
+    fun exportImageFilesToPdf(imageFiles: List<File>, out: OutputStream, a4Page: Boolean = true): Boolean {
+        if (imageFiles.isEmpty()) return false
+        val doc = PdfDocument()
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        var writtenPages = 0
+        return try {
+            imageFiles.forEach { file ->
+                if (!file.exists()) return@forEach
+                val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return@forEach
+                try {
+                    drawBitmapPage(doc, bmp, writtenPages + 1, a4Page, paint)
+                    writtenPages++
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            if (writtenPages == 0) return false
+            doc.writeTo(out)
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            doc.close()
+        }
+    }
+
+    /**
      * Exports a list of scanned bitmaps into a multi-page PDF written to [out].
      * When [a4Page] is true, formats each page as crisp 150-DPI A4 (1240x1754 or landscape).
      */
@@ -211,22 +269,7 @@ object ScanImageHelper {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         return try {
             bitmaps.forEachIndexed { idx, bmp ->
-                val (pageW, pageH) = if (a4Page) {
-                    if (bmp.width > bmp.height) 1754 to 1240 else 1240 to 1754
-                } else {
-                    max(200, bmp.width) to max(200, bmp.height)
-                }
-                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, idx + 1).create()
-                val page = doc.startPage(pageInfo)
-                val canvas = page.canvas
-                canvas.drawColor(android.graphics.Color.WHITE)
-                val scale = min(pageW.toFloat() / bmp.width, pageH.toFloat() / bmp.height)
-                val drawW = bmp.width * scale
-                val drawH = bmp.height * scale
-                val left = (pageW - drawW) * 0.5f
-                val top = (pageH - drawH) * 0.5f
-                canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), paint)
-                doc.finishPage(page)
+                drawBitmapPage(doc, bmp, idx + 1, a4Page, paint)
             }
             doc.writeTo(out)
             true
@@ -237,12 +280,49 @@ object ScanImageHelper {
         }
     }
 
+    private fun drawBitmapPage(
+        doc: PdfDocument,
+        bmp: Bitmap,
+        pageNumber: Int,
+        a4Page: Boolean,
+        paint: Paint
+    ) {
+        val (pageW, pageH) = if (a4Page) {
+            if (bmp.width > bmp.height) 1754 to 1240 else 1240 to 1754
+        } else {
+            max(200, bmp.width) to max(200, bmp.height)
+        }
+        val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNumber).create()
+        val page = doc.startPage(pageInfo)
+        val canvas = page.canvas
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val scale = min(pageW.toFloat() / bmp.width, pageH.toFloat() / bmp.height)
+        val drawW = bmp.width * scale
+        val drawH = bmp.height * scale
+        val left = (pageW - drawW) * 0.5f
+        val top = (pageH - drawH) * 0.5f
+        canvas.drawBitmap(bmp, null, RectF(left, top, left + drawW, top + drawH), paint)
+        doc.finishPage(page)
+    }
+
     fun saveScanPdfToCache(context: Context, bitmaps: List<Bitmap>, a4Page: Boolean = true): File? {
         val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val file = File(dir, "DocScan_$stamp.pdf")
         return try {
             val ok = FileOutputStream(file).use { out -> exportBitmapsToPdf(bitmaps, out, a4Page) }
+            if (ok) file else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveImageFilesPdfToCache(context: Context, imageFiles: List<File>, a4Page: Boolean = true): File? {
+        val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val file = File(dir, "DocScan_$stamp.pdf")
+        return try {
+            val ok = FileOutputStream(file).use { out -> exportImageFilesToPdf(imageFiles, out, a4Page) }
             if (ok) file else null
         } catch (_: Throwable) {
             null

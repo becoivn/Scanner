@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -18,7 +19,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -41,23 +41,29 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.example.docscan.engine.BatchSessionRepository
 import com.example.docscan.engine.DocumentDetector
 import com.example.docscan.engine.LiveQuadStabilizer
 import com.example.docscan.engine.MotionEstimator
-import com.example.docscan.engine.PerspectiveWarper
 import com.example.docscan.engine.RecentPdfItem
 import com.example.docscan.engine.RecentPdfRepository
 import com.example.docscan.engine.ScanFilterMode
 import com.example.docscan.engine.ScanImageHelper
 import com.example.docscan.engine.TrackingState
+import com.example.docscan.model.BatchPage
+import com.example.docscan.model.CoordinateMapper
+import com.example.docscan.model.CropBounds
 import com.example.docscan.model.DocumentQuad
+import com.example.docscan.model.FrameMappingSpec
 import com.example.docscan.model.PreviewScaleMode
+import com.example.docscan.ui.BatchStudioScreen
 import com.example.docscan.ui.CropAdjustView
 import com.example.docscan.ui.HomeDashboardScreen
 import com.example.docscan.ui.PdfReaderController
@@ -72,7 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
-    private enum class UiMode { HOME, CAMERA, CROP_ADJUST, RESULT, PDF_READER }
+    private enum class UiMode { HOME, CAMERA, CROP_ADJUST, BATCH_STUDIO, PDF_READER }
 
     private data class PinnedFrame(
         val quad: DocumentQuad,
@@ -118,16 +124,21 @@ class MainActivity : ComponentActivity() {
     private var boundViewWidth = 0
     private var boundViewHeight = 0
 
-    private var capturedSourceBitmap: Bitmap? = null
-    private var dewarpedOriginalBitmap: Bitmap? = null
-    private var displayedResultBitmap: Bitmap? = null
-    private val scannedPagesQueue = ArrayList<Bitmap>()
-    private var currentFilter = ScanFilterMode.ENHANCED
+    // Batch & crop state
+    private val batchPagesState = mutableStateOf<List<BatchPage>>(emptyList())
+    private val batchSelectedIndexState = mutableIntStateOf(0)
+    private val batchImportProgressState = mutableStateOf<Pair<Int, Int>?>(null)
+    private val batchBusyState = mutableStateOf(false)
+    private var appendOnNextPhotoPick = false
+    private var editingCropPageIndex = -1
+    private var editingFromBatchStudio = false
+    private var editingRawBitmap: Bitmap? = null
+    private var currentDefaultFilter = ScanFilterMode.ENHANCED
 
     private val recentPdfsState = mutableStateOf<List<RecentPdfItem>>(emptyList())
     private var pendingDownloadSourceFile: File? = null
 
-    // Home & Camera UI
+    // UI layers
     private lateinit var homeComposeView: ComposeView
     private lateinit var cameraContainer: FrameLayout
     private lateinit var previewView: PreviewView
@@ -145,15 +156,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var openPdfBtn: TextView
     private lateinit var savedBadgeBtn: TextView
 
-    // Crop & Result & PDF UI
     private lateinit var cropContainer: FrameLayout
     private lateinit var cropAdjustView: CropAdjustView
-    private lateinit var resultContainer: FrameLayout
-    private lateinit var resultImageView: ImageView
-    private lateinit var filterOriginalBtn: TextView
-    private lateinit var filterEnhancedBtn: TextView
-    private lateinit var filterBwBtn: TextView
-    private lateinit var resultA4Btn: TextView
+    private lateinit var batchComposeView: ComposeView
     private lateinit var pdfReader: PdfReaderController
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -165,8 +170,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) openImportedPhoto(uri)
+    private val pickBatchPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        if (uris.isNotEmpty()) {
+            importBatchPhotos(uris, appendToExisting = appendOnNextPhotoPick)
+        }
+        appendOnNextPhotoPick = false
     }
 
     private val openPdfLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -233,17 +241,17 @@ class MainActivity : ComponentActivity() {
         buildHomeUi(root)
         buildCameraUi(root, density)
         buildCropUi(root, density)
-        buildResultUi(root, density)
+        buildBatchStudioUi(root)
         pdfReader = PdfReaderController(
             activity = this,
             executor = executor,
-            onClose = { switchToHome() },
+            onClose = { switchToHome(clearBatch = false) },
             onRequestSavePdf = { suggested -> savePdfLauncher.launch(suggested) }
         )
         root.addView(pdfReader.rootView, FrameLayout.LayoutParams(-1, -1))
 
         setContentView(root)
-        switchToHome()
+        switchToHome(clearBatch = true)
         refreshRecentPdfs()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -251,11 +259,24 @@ class MainActivity : ComponentActivity() {
                 when (uiMode) {
                     UiMode.PDF_READER -> {
                         pdfReader.closeDocument()
-                        switchToHome()
+                        switchToHome(clearBatch = false)
                     }
-                    UiMode.RESULT -> switchMode(UiMode.CROP_ADJUST)
-                    UiMode.CROP_ADJUST -> returnToCamera()
-                    UiMode.CAMERA -> switchToHome()
+                    UiMode.BATCH_STUDIO -> {
+                        if (batchPagesState.value.isEmpty()) {
+                            switchToHome(clearBatch = true)
+                        } else {
+                            // Let user confirm or keep editing via UI; back from 1-tap clears only if empty
+                            switchToHome(clearBatch = false)
+                        }
+                    }
+                    UiMode.CROP_ADJUST -> cancelCropAdjust()
+                    UiMode.CAMERA -> {
+                        if (batchPagesState.value.isNotEmpty()) {
+                            switchMode(UiMode.BATCH_STUDIO)
+                        } else {
+                            switchToHome(clearBatch = true)
+                        }
+                    }
                     UiMode.HOME -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -272,25 +293,19 @@ class MainActivity : ComponentActivity() {
                 val density = resources.displayMetrics.density
                 HomeDashboardScreen(
                     recentPdfs = recentPdfsState.value,
-                    onStartAiScan = {
+                    onStartCameraScan = {
+                        clearBatchSession()
                         autoCaptureEnabled = true
                         autoA4Enabled = true
                         syncCameraModeToggles(density)
                         openCameraMode()
                     },
+                    onPickBatchPhotos = {
+                        appendOnNextPhotoPick = false
+                        pickBatchPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
                     onOpenPdfPicker = {
                         openPdfLauncher.launch(arrayOf("application/pdf"))
-                    },
-                    onPickPhotoToPdf = {
-                        autoA4Enabled = true
-                        syncA4ToggleUi(density)
-                        pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    onStartCameraA4 = {
-                        autoCaptureEnabled = false
-                        autoA4Enabled = true
-                        syncCameraModeToggles(density)
-                        openCameraMode()
                     },
                     onOpenRecentPdf = { item ->
                         val f = File(item.filePath)
@@ -333,6 +348,53 @@ class MainActivity : ComponentActivity() {
         root.addView(homeComposeView, FrameLayout.LayoutParams(-1, -1))
     }
 
+    private fun buildBatchStudioUi(root: FrameLayout) {
+        batchComposeView = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                BatchStudioScreen(
+                    pages = batchPagesState.value,
+                    selectedIndex = batchSelectedIndexState.intValue,
+                    importProgress = batchImportProgressState.value,
+                    isBusy = batchBusyState.value,
+                    onSelectPage = { idx ->
+                        batchSelectedIndexState.intValue = idx.coerceIn(0, (batchPagesState.value.size - 1).coerceAtLeast(0))
+                    },
+                    onBack = { switchToHome(clearBatch = false) },
+                    onDiscardAndExit = { switchToHome(clearBatch = true) },
+                    onAddPhotos = {
+                        appendOnNextPhotoPick = true
+                        pickBatchPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onAddCameraScan = { openCameraMode() },
+                    onEditCorners = { idx -> openCropForBatchPage(idx, fromBatchStudio = true) },
+                    onRotatePage = { idx ->
+                        updateBatchPageAsync(idx) { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
+                    },
+                    onToggleAutoFlatten = { idx ->
+                        updateBatchPageAsync(idx) { it.copy(autoFlatten = !it.autoFlatten) }
+                    },
+                    onToggleForceA4 = { idx ->
+                        updateBatchPageAsync(idx) { it.copy(forceA4 = !it.forceA4) }
+                    },
+                    onSelectFilter = { idx, mode ->
+                        currentDefaultFilter = mode
+                        updateBatchPageAsync(idx) { it.copy(filterMode = mode) }
+                    },
+                    onApplyFilterToAll = { mode ->
+                        currentDefaultFilter = mode
+                        applyFilterToAllBatchPages(mode)
+                    },
+                    onMovePage = { from, to -> moveBatchPage(from, to) },
+                    onDeletePage = { idx -> deleteBatchPage(idx) },
+                    onSaveSingleImage = { idx -> saveBatchPageImage(idx) },
+                    onExportPdf = { exportBatchToPdfReader() }
+                )
+            }
+        }
+        root.addView(batchComposeView, FrameLayout.LayoutParams(-1, -1))
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildCameraUi(root: FrameLayout, density: Float) {
         cameraContainer = FrameLayout(this)
@@ -355,20 +417,20 @@ class MainActivity : ComponentActivity() {
             text = getString(R.string.status_prompt_paper)
             textSize = 13.5f
             setTextColor(Color.WHITE)
-            background = ScannerUiFactory.pillDrawable(0xB80D1F1A.toInt(), 20f, density)
+            background = ScannerUiFactory.pillDrawable(0xCC111622.toInt(), 20f, density)
             setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
         }
 
-        autoToggle = ScannerUiFactory.makeActionPill(this, getString(R.string.action_auto_on), density, 0xCC19B77A.toInt()).apply {
+        autoToggle = ScannerUiFactory.makeActionPill(this, getString(R.string.action_auto_on), density, 0xCC2553E8.toInt()).apply {
             setOnClickListener {
                 autoCaptureEnabled = !autoCaptureEnabled
                 text = getString(if (autoCaptureEnabled) R.string.action_auto_on else R.string.action_auto_off)
-                background = ScannerUiFactory.pillDrawable(if (autoCaptureEnabled) 0xCC19B77A.toInt() else 0xAA162620.toInt(), 22f, density)
+                background = ScannerUiFactory.pillDrawable(if (autoCaptureEnabled) 0xCC2553E8.toInt() else 0xCC161B26.toInt(), 22f, density)
                 if (!autoCaptureEnabled) shutterBtn.autoProgress = 0f
             }
         }
 
-        a4Toggle = ScannerUiFactory.makeActionPill(this, getString(R.string.action_a4_on), density, 0xCC19B77A.toInt()).apply {
+        a4Toggle = ScannerUiFactory.makeActionPill(this, getString(R.string.action_a4_on), density, 0xCC2553E8.toInt()).apply {
             setOnClickListener {
                 autoA4Enabled = !autoA4Enabled
                 syncA4ToggleUi(density)
@@ -386,20 +448,26 @@ class MainActivity : ComponentActivity() {
                 torchEnabled = !torchEnabled
                 cam.cameraControl.enableTorch(torchEnabled)
                 text = getString(if (torchEnabled) R.string.action_flash_on else R.string.action_flash_off)
-                background = ScannerUiFactory.pillDrawable(if (torchEnabled) 0xCCFFB300.toInt() else 0xAA162620.toInt(), 22f, density)
+                background = ScannerUiFactory.pillDrawable(if (torchEnabled) 0xCCFFB300.toInt() else 0xCC161B26.toInt(), 22f, density)
             }
         }
 
         diagToggle = ScannerUiFactory.makeActionPill(this, getString(R.string.action_diag), density).apply {
             setOnClickListener {
                 diagEnabled = !diagEnabled
-                background = ScannerUiFactory.pillDrawable(if (diagEnabled) 0xCC19B77A.toInt() else 0xAA162620.toInt(), 22f, density)
+                background = ScannerUiFactory.pillDrawable(if (diagEnabled) 0xCC2553E8.toInt() else 0xCC161B26.toInt(), 22f, density)
                 diagPanel.visibility = if (diagEnabled) View.VISIBLE else View.GONE
             }
         }
 
         homeBackBtn = ScannerUiFactory.makeActionPill(this, "‹ ${getString(R.string.home_back_home)}", density).apply {
-            setOnClickListener { switchToHome() }
+            setOnClickListener {
+                if (batchPagesState.value.isNotEmpty()) {
+                    switchMode(UiMode.BATCH_STUDIO)
+                } else {
+                    switchToHome(clearBatch = true)
+                }
+            }
         }
 
         val topRow = LinearLayout(this).apply {
@@ -427,8 +495,8 @@ class MainActivity : ComponentActivity() {
         diagPanel = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(0xFFE6FFF4.toInt())
-            background = ScannerUiFactory.pillDrawable(0xCC091410.toInt(), 12f, density)
+            setTextColor(0xFFDCE5FF.toInt())
+            background = ScannerUiFactory.pillDrawable(0xD60E121B.toInt(), 12f, density)
             val pad = (10 * density).toInt()
             setPadding(pad, pad, pad, pad)
             visibility = View.GONE
@@ -436,11 +504,12 @@ class MainActivity : ComponentActivity() {
 
         pickPhotoBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_test_photo), density).apply {
             setOnClickListener {
-                pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                appendOnNextPhotoPick = batchPagesState.value.isNotEmpty()
+                pickBatchPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
         }
 
-        openPdfBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_open_pdf), density, 0xCC1D3B31.toInt()).apply {
+        openPdfBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_open_pdf), density, 0xCC1E2638.toInt()).apply {
             setOnClickListener {
                 openPdfLauncher.launch(arrayOf("application/pdf"))
             }
@@ -452,10 +521,14 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { captureDocument() }
         }
 
-        savedBadgeBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.scans_count_badge, 0), density, 0xCC19B77A.toInt()).apply {
+        savedBadgeBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.scans_count_badge, 0), density, 0xCC2553E8.toInt()).apply {
             isEnabled = false
             alpha = 0.45f
-            setOnClickListener { openQueueAsPdf() }
+            setOnClickListener {
+                if (batchPagesState.value.isNotEmpty()) {
+                    switchMode(UiMode.BATCH_STUDIO)
+                }
+            }
         }
 
         val leftActions = LinearLayout(this).apply {
@@ -468,7 +541,7 @@ class MainActivity : ComponentActivity() {
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ScannerUiFactory.pillDrawable(0xB3091410.toInt(), 28f, density)
+            background = ScannerUiFactory.pillDrawable(0xD6111622.toInt(), 28f, density)
             setPadding((14 * density).toInt(), (10 * density).toInt(), (14 * density).toInt(), (10 * density).toInt())
             addView(leftActions, LinearLayout.LayoutParams(0, -2, 1.15f))
             addView(shutterBtn, LinearLayout.LayoutParams(shutterSize, shutterSize).apply {
@@ -523,7 +596,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildCropUi(root: FrameLayout, density: Float) {
-        cropContainer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        cropContainer = FrameLayout(this).apply { setBackgroundColor(0xFF0E121B.toInt()) }
         cropAdjustView = CropAdjustView(this).apply {
             contentDescription = getString(R.string.desc_crop_adjust)
         }
@@ -531,14 +604,14 @@ class MainActivity : ComponentActivity() {
             text = getString(R.string.crop_hint)
             textSize = 13.5f
             setTextColor(Color.WHITE)
-            background = ScannerUiFactory.pillDrawable(0xB30D1F1A.toInt(), 20f, density)
+            background = ScannerUiFactory.pillDrawable(0xCC111622.toInt(), 20f, density)
             setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
         }
         val retakeBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_retake), density).apply {
-            setOnClickListener { returnToCamera() }
+            setOnClickListener { cancelCropAdjust() }
         }
-        val applyBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_crop_apply), density, 0xFF19B77A.toInt()).apply {
-            setOnClickListener { applyPerspectiveWarp() }
+        val applyBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_crop_apply), density, 0xFF2553E8.toInt()).apply {
+            setOnClickListener { confirmCropAdjust() }
         }
         val cropBottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -566,106 +639,12 @@ class MainActivity : ComponentActivity() {
         root.addView(cropContainer, FrameLayout.LayoutParams(-1, -1))
     }
 
-    private fun buildResultUi(root: FrameLayout, density: Float) {
-        resultContainer = FrameLayout(this).apply { setBackgroundColor(0xFF0A110E.toInt()) }
-        resultImageView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = getString(R.string.desc_result_preview)
-        }
-
-        filterOriginalBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.filter_original), density).apply {
-            setOnClickListener { applyResultFilter(ScanFilterMode.ORIGINAL, density) }
-        }
-        filterEnhancedBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.filter_enhanced), density, 0xFF19B77A.toInt()).apply {
-            setOnClickListener { applyResultFilter(ScanFilterMode.ENHANCED, density) }
-        }
-        filterBwBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.filter_bw), density).apply {
-            setOnClickListener { applyResultFilter(ScanFilterMode.BLACK_WHITE, density) }
-        }
-        resultA4Btn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_a4_on), density, 0xCC19B77A.toInt()).apply {
-            setOnClickListener {
-                autoA4Enabled = !autoA4Enabled
-                syncA4ToggleUi(density)
-                applyPerspectiveWarp()
-            }
-        }
-        val filterRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            val gap = (8 * density).toInt()
-            addView(filterOriginalBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(filterEnhancedBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(filterBwBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(resultA4Btn, LinearLayout.LayoutParams(-2, -2))
-        }
-
-        val adjustBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_adjust_corners), density).apply {
-            setOnClickListener { switchMode(UiMode.CROP_ADJUST) }
-        }
-        val addPageBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_add_page), density, 0xCC1D3B31.toInt()).apply {
-            setOnClickListener { addCurrentPageAndScanNext() }
-        }
-        val exportPdfBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_export_pdf), density, 0xFF19B77A.toInt()).apply {
-            setOnClickListener { exportCurrentToPdfReader() }
-        }
-        val saveBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_save), density).apply {
-            setOnClickListener { saveCurrentResult() }
-        }
-        val shareBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_share), density).apply {
-            setOnClickListener { shareCurrentResult() }
-        }
-        val nextBtn = ScannerUiFactory.makeActionPill(this, getString(R.string.action_scan_next), density).apply {
-            setOnClickListener { returnToCamera() }
-        }
-        val actionsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val gap = (8 * density).toInt()
-            addView(exportPdfBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(addPageBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(saveBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(shareBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(adjustBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = gap })
-            addView(nextBtn, LinearLayout.LayoutParams(-2, -2))
-        }
-        val actionsScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(actionsRow)
-        }
-
-        val controlsColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(filterRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (10 * density).toInt() })
-            addView(actionsScroll, LinearLayout.LayoutParams(-1, -2))
-        }
-
-        resultContainer.addView(resultImageView, FrameLayout.LayoutParams(-1, -1).apply {
-            topMargin = (56 * density).toInt()
-            bottomMargin = (140 * density).toInt()
-        })
-        resultContainer.addView(controlsColumn, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-            marginStart = (12 * density).toInt()
-            marginEnd = (12 * density).toInt()
-        })
-
-        ViewCompat.setOnApplyWindowInsetsListener(resultContainer) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            (resultImageView.layoutParams as FrameLayout.LayoutParams).topMargin = bars.top + (16 * density).toInt()
-            (controlsColumn.layoutParams as FrameLayout.LayoutParams).bottomMargin = bars.bottom + (14 * density).toInt()
-            resultImageView.requestLayout()
-            controlsColumn.requestLayout()
-            insets
-        }
-        root.addView(resultContainer, FrameLayout.LayoutParams(-1, -1))
-    }
-
     private fun switchMode(mode: UiMode) {
         uiMode = mode
         homeComposeView.visibility = if (mode == UiMode.HOME) View.VISIBLE else View.GONE
         cameraContainer.visibility = if (mode == UiMode.CAMERA) View.VISIBLE else View.GONE
         cropContainer.visibility = if (mode == UiMode.CROP_ADJUST) View.VISIBLE else View.GONE
-        resultContainer.visibility = if (mode == UiMode.RESULT) View.VISIBLE else View.GONE
+        batchComposeView.visibility = if (mode == UiMode.BATCH_STUDIO) View.VISIBLE else View.GONE
         pdfReader.rootView.visibility = if (mode == UiMode.PDF_READER) View.VISIBLE else View.GONE
     }
 
@@ -699,21 +678,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun switchToHome() {
-        isCapturing = false
-        shutterBtn.autoProgress = 0f
-        stabilizer.reset()
-        motionEstimator.reset()
-        lastAnalyzeTimestampMs = 0L
-        trackedHintQuad = null
-        latestStabilizedFrame = null
-        pinnedFrame = null
-        overlay.update(null, 0, 0)
-        cropAdjustView.clear()
-        resultImageView.setImageDrawable(null)
-        capturedSourceBitmap?.recycle(); capturedSourceBitmap = null
-        dewarpedOriginalBitmap?.recycle(); dewarpedOriginalBitmap = null
-        displayedResultBitmap?.recycle(); displayedResultBitmap = null
+    private fun clearBatchSession() {
+        batchPagesState.value = emptyList()
+        batchSelectedIndexState.intValue = 0
+        batchImportProgressState.value = null
+        batchBusyState.value = false
+        executor.execute { BatchSessionRepository.clearSession(this) }
+    }
+
+    private fun switchToHome(clearBatch: Boolean) {
+        resetScannerTransientState()
+        if (clearBatch) {
+            clearBatchSession()
+        }
         switchMode(UiMode.HOME)
         refreshRecentPdfs()
     }
@@ -721,7 +698,7 @@ class MainActivity : ComponentActivity() {
     private fun syncCameraModeToggles(density: Float) {
         autoToggle.text = getString(if (autoCaptureEnabled) R.string.action_auto_on else R.string.action_auto_off)
         autoToggle.background = ScannerUiFactory.pillDrawable(
-            if (autoCaptureEnabled) 0xCC19B77A.toInt() else 0xAA162620.toInt(),
+            if (autoCaptureEnabled) 0xCC2553E8.toInt() else 0xCC161B26.toInt(),
             22f,
             density
         )
@@ -731,11 +708,9 @@ class MainActivity : ComponentActivity() {
 
     private fun syncA4ToggleUi(density: Float) {
         val label = getString(if (autoA4Enabled) R.string.action_a4_on else R.string.action_a4_off)
-        val bgColor = if (autoA4Enabled) 0xCC19B77A.toInt() else 0xAA162620.toInt()
+        val bgColor = if (autoA4Enabled) 0xCC2553E8.toInt() else 0xCC161B26.toInt()
         a4Toggle.text = label
         a4Toggle.background = ScannerUiFactory.pillDrawable(bgColor, 22f, density)
-        resultA4Btn.text = label
-        resultA4Btn.background = ScannerUiFactory.pillDrawable(bgColor, 22f, density)
     }
 
     private fun toggleFramePin(density: Float) {
@@ -762,13 +737,13 @@ class MainActivity : ComponentActivity() {
         } else {
             pinnedFrame = null
             pinToggle.text = getString(R.string.action_pin_off)
-            pinToggle.background = ScannerUiFactory.pillDrawable(0xAA162620.toInt(), 22f, density)
+            pinToggle.background = ScannerUiFactory.pillDrawable(0xCC161B26.toInt(), 22f, density)
             statusPill.text = getString(R.string.status_searching)
         }
     }
 
     private fun updateQueueBadge() {
-        val count = scannedPagesQueue.size
+        val count = batchPagesState.value.size
         savedBadgeBtn.text = getString(R.string.scans_count_badge, count)
         savedBadgeBtn.isEnabled = count > 0
         savedBadgeBtn.alpha = if (count > 0) 1f else 0.45f
@@ -785,23 +760,8 @@ class MainActivity : ComponentActivity() {
         pinnedFrame = null
         overlay.update(null, 0, 0)
         cropAdjustView.clear()
-        resultImageView.setImageDrawable(null)
-        capturedSourceBitmap?.recycle(); capturedSourceBitmap = null
-        dewarpedOriginalBitmap?.recycle(); dewarpedOriginalBitmap = null
-        displayedResultBitmap?.recycle(); displayedResultBitmap = null
-    }
-
-    private fun returnToCamera() {
-        if (!cameraStarted) {
-            switchToHome()
-            return
-        }
-        resetScannerTransientState()
-        updateQueueBadge()
-        switchMode(UiMode.CAMERA)
-        statusPill.text = getString(
-            if (framePinMode) R.string.status_pin_waiting else R.string.status_searching
-        )
+        editingRawBitmap?.recycle()
+        editingRawBitmap = null
     }
 
     private fun triggerTapToFocus(x: Float, y: Float) {
@@ -817,6 +777,8 @@ class MainActivity : ComponentActivity() {
     private fun captureDocument() {
         if (isCapturing || uiMode != UiMode.CAMERA) return
         val capture = imageCapture ?: return
+        val isPinnedSnap = framePinMode && pinnedFrame != null
+        val liveSnap = (if (framePinMode) pinnedFrame else null) ?: latestStabilizedFrame
         isCapturing = true
         statusPill.text = getString(R.string.status_capturing)
 
@@ -829,47 +791,74 @@ class MainActivity : ComponentActivity() {
                         onCaptureFailedUi()
                         return
                     }
-                    val pin = if (framePinMode) pinnedFrame else null
-                    val detected = if (pin != null) {
-                        val spec = com.example.docscan.model.FrameMappingSpec(
-                            frameWidth = pin.sourceWidth,
-                            frameHeight = pin.sourceHeight,
-                            crop = com.example.docscan.model.CropBounds(
-                                pin.cropRect.left,
-                                pin.cropRect.top,
-                                pin.cropRect.right,
-                                pin.cropRect.bottom
-                            ),
-                            rotationDegrees = pin.rotation,
-                            viewWidth = bmp.width,
-                            viewHeight = bmp.height,
-                            isMirrored = pin.isMirrored,
-                            scaleMode = PreviewScaleMode.FILL_CENTER
-                        )
-                        com.example.docscan.model.CoordinateMapper.mapQuad(pin.quad, spec)
-                    } else {
-                        val yuv = ScanImageHelper.bitmapToYuv420(bmp)
-                        stillDetector.detect(
-                            y = yuv.y,
-                            width = yuv.width,
-                            height = yuv.height,
-                            rowStride = yuv.width,
-                            u = yuv.u,
-                            v = yuv.v,
-                            uvRowStride = yuv.uvRowStride,
-                            uvPixelStride = 1
-                        )?.quad
-                    }
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) {
-                            bmp.recycle()
-                            return@runOnUiThread
+                    try {
+                        val mappedLiveQuad = liveSnap?.let { snap ->
+                            CoordinateMapper.mapAnalysisQuadToBitmap(
+                                quad = snap.quad,
+                                frameWidth = snap.sourceWidth,
+                                frameHeight = snap.sourceHeight,
+                                cropBounds = CropBounds(
+                                    snap.cropRect.left,
+                                    snap.cropRect.top,
+                                    snap.cropRect.right,
+                                    snap.cropRect.bottom
+                                ),
+                                rotationDegrees = snap.rotation,
+                                bitmapWidth = bmp.width,
+                                bitmapHeight = bmp.height
+                            )
                         }
-                        capturedSourceBitmap?.recycle()
-                        capturedSourceBitmap = bmp
-                        cropAdjustView.setImageAndQuad(bmp, detected)
-                        isCapturing = false
-                        switchMode(UiMode.CROP_ADJUST)
+
+                        val stillQuad = if (isPinnedSnap) {
+                            null
+                        } else {
+                            val yuv = ScanImageHelper.bitmapToYuv420(bmp)
+                            stillDetector.detect(
+                                y = yuv.y,
+                                width = yuv.width,
+                                height = yuv.height,
+                                rowStride = yuv.width,
+                                u = yuv.u,
+                                v = yuv.v,
+                                uvRowStride = yuv.uvRowStride,
+                                uvPixelStride = 1,
+                                previousQuad = mappedLiveQuad
+                            )?.quad
+                        }
+
+                        val detected = CoordinateMapper.chooseCaptureQuad(
+                            mappedLiveQuad = mappedLiveQuad,
+                            stillQuad = stillQuad,
+                            bitmapWidth = bmp.width,
+                            bitmapHeight = bmp.height,
+                            isPinned = isPinnedSnap
+                        )
+
+                        val createdPage = BatchSessionRepository.createPageFromBitmap(
+                            context = this@MainActivity,
+                            rawBmp = bmp,
+                            detectedQuad = detected,
+                            defaultFilter = currentDefaultFilter,
+                            autoFlatten = true,
+                            forceA4 = autoA4Enabled
+                        )
+
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed || createdPage == null) {
+                                onCaptureFailedUi()
+                                return@runOnUiThread
+                            }
+                            val updated = batchPagesState.value + createdPage
+                            batchPagesState.value = updated
+                            batchSelectedIndexState.intValue = updated.lastIndex
+                            editingFromBatchStudio = true
+                            updateQueueBadge()
+                            isCapturing = false
+                            shutterBtn.autoProgress = 0f
+                            switchMode(UiMode.BATCH_STUDIO)
+                        }
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
                     }
                 } catch (t: Throwable) {
                     Log.w(TAG, "Capture processing error", t)
@@ -893,147 +882,210 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openImportedPhoto(uri: Uri) {
-        isCapturing = true
+    private fun importBatchPhotos(uris: List<Uri>, appendToExisting: Boolean) {
+        if (uris.isEmpty()) return
+        if (!appendToExisting) {
+            batchPagesState.value = emptyList()
+            batchSelectedIndexState.intValue = 0
+        }
+        batchImportProgressState.value = 0 to uris.size
+        switchMode(UiMode.BATCH_STUDIO)
+
         executor.execute {
-            try {
-                val bmp = ScanImageHelper.decodeUriScaled(this, uri, maxDim = 1440) ?: return@execute
-                val yuv = ScanImageHelper.bitmapToYuv420(bmp)
-                val detected = stillDetector.detect(
-                    y = yuv.y,
-                    width = yuv.width,
-                    height = yuv.height,
-                    rowStride = yuv.width,
-                    u = yuv.u,
-                    v = yuv.v,
-                    uvRowStride = yuv.uvRowStride,
-                    uvPixelStride = 1
-                )?.quad
+            if (!appendToExisting) {
+                BatchSessionRepository.clearSession(this)
+            }
+            val filterToUse = currentDefaultFilter
+            val useA4 = autoA4Enabled
+            val total = uris.size
+            val startingSize = batchPagesState.value.size
+
+            uris.forEachIndexed { idx, uri ->
+                val page = runCatching {
+                    BatchSessionRepository.createPageFromUri(
+                        context = this,
+                        uri = uri,
+                        detector = stillDetector,
+                        defaultFilter = filterToUse,
+                        autoFlatten = true,
+                        forceA4 = useA4
+                    )
+                }.getOrNull()
+
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) {
-                        bmp.recycle()
-                        return@runOnUiThread
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (page != null) {
+                        val nextList = batchPagesState.value + page
+                        batchPagesState.value = nextList
+                        if (startingSize == 0 && idx == 0) {
+                            batchSelectedIndexState.intValue = 0
+                        }
+                        updateQueueBadge()
                     }
-                    capturedSourceBitmap?.recycle()
-                    capturedSourceBitmap = bmp
-                    cropAdjustView.setImageAndQuad(bmp, detected)
-                    isCapturing = false
-                    switchMode(UiMode.CROP_ADJUST)
+                    batchImportProgressState.value = (idx + 1) to total
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Import photo failed", t)
-                runOnUiThread { isCapturing = false }
+            }
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                batchImportProgressState.value = null
+                if (batchPagesState.value.isEmpty()) {
+                    Toast.makeText(this, R.string.status_capture_failed, Toast.LENGTH_SHORT).show()
+                    switchToHome(clearBatch = true)
+                }
             }
         }
     }
 
-    private fun applyPerspectiveWarp() {
-        val src = capturedSourceBitmap ?: return
+    private fun openCropForBatchPage(index: Int, fromBatchStudio: Boolean) {
+        val page = batchPagesState.value.getOrNull(index) ?: return
+        batchBusyState.value = true
+        executor.execute {
+            val raw = BatchSessionRepository.loadRawBitmap(page)
+            runOnUiThread {
+                batchBusyState.value = false
+                if (raw == null || isFinishing || isDestroyed) return@runOnUiThread
+                editingCropPageIndex = index
+                editingFromBatchStudio = fromBatchStudio
+                editingRawBitmap?.recycle()
+                editingRawBitmap = raw
+                cropAdjustView.setImageAndQuad(raw, page.quad)
+                switchMode(UiMode.CROP_ADJUST)
+            }
+        }
+    }
+
+    private fun confirmCropAdjust() {
+        val idx = editingCropPageIndex
         val quad = cropAdjustView.currentQuad()
-        val density = resources.displayMetrics.density
-        val useA4 = autoA4Enabled
+        cropAdjustView.clear()
+        editingRawBitmap?.recycle()
+        editingRawBitmap = null
+
+        val list = batchPagesState.value
+        if (idx !in list.indices) {
+            switchMode(UiMode.BATCH_STUDIO)
+            return
+        }
+        batchBusyState.value = true
+        val target = list[idx].copy(quad = quad, autoFlatten = true)
+        switchMode(UiMode.BATCH_STUDIO)
         executor.execute {
-            val warped = PerspectiveWarper.warpQuad(src, quad, maxOutputSide = 1600, forceA4 = useA4)
-            val filtered = PerspectiveWarper.applyFilter(warped, currentFilter)
+            val rerendered = BatchSessionRepository.rerenderPage(target)
             runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    warped.recycle()
-                    if (filtered !== warped) filtered.recycle()
-                    return@runOnUiThread
+                batchBusyState.value = false
+                val curr = batchPagesState.value.toMutableList()
+                if (idx in curr.indices && curr[idx].id == rerendered.id) {
+                    curr[idx] = rerendered
+                    batchPagesState.value = curr
+                    batchSelectedIndexState.intValue = idx
                 }
-                dewarpedOriginalBitmap?.recycle()
-                dewarpedOriginalBitmap = warped
-                if (displayedResultBitmap !== warped) displayedResultBitmap?.recycle()
-                displayedResultBitmap = filtered
-                resultImageView.setImageBitmap(filtered)
-                updateFilterButtonColors(density)
-                switchMode(UiMode.RESULT)
             }
         }
     }
 
-    private fun addCurrentPageAndScanNext() {
-        val bmp = displayedResultBitmap ?: return
-        val copy = bmp.copy(Bitmap.Config.ARGB_8888, false)
-        scannedPagesQueue.add(copy)
-        Toast.makeText(this, getString(R.string.scans_count_badge, scannedPagesQueue.size), Toast.LENGTH_SHORT).show()
-        returnToCamera()
-    }
-
-    private fun exportCurrentToPdfReader() {
-        val current = displayedResultBitmap ?: return
-        val pages = ArrayList<Bitmap>(scannedPagesQueue.size + 1).apply {
-            addAll(scannedPagesQueue)
-            add(current)
+    private fun cancelCropAdjust() {
+        cropAdjustView.clear()
+        editingRawBitmap?.recycle()
+        editingRawBitmap = null
+        val idx = editingCropPageIndex
+        if (!editingFromBatchStudio && idx in batchPagesState.value.indices) {
+            // Cancelled fresh camera shot: remove that unconfirmed page and go back to camera
+            val removed = batchPagesState.value[idx]
+            val remaining = batchPagesState.value.toMutableList().apply { removeAt(idx) }
+            batchPagesState.value = remaining
+            batchSelectedIndexState.intValue = remaining.lastIndex.coerceAtLeast(0)
+            updateQueueBadge()
+            executor.execute { BatchSessionRepository.deletePageFiles(removed) }
+            openCameraMode()
+        } else {
+            switchMode(UiMode.BATCH_STUDIO)
         }
-        openBitmapsInPdfReader(pages)
     }
 
-    private fun openQueueAsPdf() {
-        if (scannedPagesQueue.isEmpty()) return
-        openBitmapsInPdfReader(scannedPagesQueue.toList())
-    }
-
-    private fun openBitmapsInPdfReader(pages: List<Bitmap>) {
-        val useA4 = autoA4Enabled
+    private fun updateBatchPageAsync(index: Int, transform: (BatchPage) -> BatchPage) {
+        val currentList = batchPagesState.value
+        val existing = currentList.getOrNull(index) ?: return
+        val updatedMeta = transform(existing)
+        batchBusyState.value = true
         executor.execute {
-            val cacheFile = ScanImageHelper.saveScanPdfToCache(this, pages, a4Page = useA4)
-            if (cacheFile == null) {
+            val rendered = BatchSessionRepository.rerenderPage(updatedMeta)
+            runOnUiThread {
+                batchBusyState.value = false
+                val mut = batchPagesState.value.toMutableList()
+                val matchIdx = mut.indexOfFirst { it.id == rendered.id }
+                if (matchIdx >= 0) {
+                    mut[matchIdx] = rendered
+                    batchPagesState.value = mut
+                }
+            }
+        }
+    }
+
+    private fun applyFilterToAllBatchPages(mode: ScanFilterMode) {
+        val snapshot = batchPagesState.value
+        if (snapshot.isEmpty()) return
+        val total = snapshot.size
+        batchImportProgressState.value = 0 to total
+        executor.execute {
+            val updatedList = ArrayList<BatchPage>(total)
+            snapshot.forEachIndexed { idx, page ->
+                val next = if (page.filterMode == mode) {
+                    page
+                } else {
+                    BatchSessionRepository.rerenderPage(page.copy(filterMode = mode))
+                }
+                updatedList.add(next)
                 runOnUiThread {
-                    Toast.makeText(this, getString(R.string.status_pdf_saved_fail), Toast.LENGTH_SHORT).show()
-                }
-                return@execute
-            }
-            val savedItem = RecentPdfRepository.saveScannedPdf(this, cacheFile, isA4 = useA4, dpiLabel = "200 DPI")
-            val updatedList = RecentPdfRepository.loadAll(this)
-            val targetFile = savedItem?.let { File(it.filePath) } ?: cacheFile
-            runOnUiThread {
-                recentPdfsState.value = updatedList
-                scannedPagesQueue.forEach { if (!it.isRecycled) it.recycle() }
-                scannedPagesQueue.clear()
-                updateQueueBadge()
-                pdfReader.openFile(targetFile) { ok ->
-                    if (ok) {
-                        switchMode(UiMode.PDF_READER)
+                    if (!isFinishing && !isDestroyed) {
+                        batchImportProgressState.value = (idx + 1) to total
                     }
                 }
             }
-        }
-    }
-
-    private fun applyResultFilter(mode: ScanFilterMode, density: Float) {
-        currentFilter = mode
-        updateFilterButtonColors(density)
-        val base = dewarpedOriginalBitmap ?: return
-        executor.execute {
-            val filtered = PerspectiveWarper.applyFilter(base, mode)
             runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    if (filtered !== base) filtered.recycle()
-                    return@runOnUiThread
-                }
-                if (displayedResultBitmap !== base && displayedResultBitmap !== filtered) {
-                    displayedResultBitmap?.recycle()
-                }
-                displayedResultBitmap = filtered
-                resultImageView.setImageBitmap(filtered)
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                batchPagesState.value = updatedList
+                batchImportProgressState.value = null
+                Toast.makeText(this, getString(R.string.filter_applied_all, total), Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private fun updateFilterButtonColors(density: Float) {
-        val active = 0xFF19B77A.toInt()
-        val idle = 0xAA162620.toInt()
-        filterOriginalBtn.background = ScannerUiFactory.pillDrawable(if (currentFilter == ScanFilterMode.ORIGINAL) active else idle, 22f, density)
-        filterEnhancedBtn.background = ScannerUiFactory.pillDrawable(if (currentFilter == ScanFilterMode.ENHANCED) active else idle, 22f, density)
-        filterBwBtn.background = ScannerUiFactory.pillDrawable(if (currentFilter == ScanFilterMode.BLACK_WHITE) active else idle, 22f, density)
+    private fun moveBatchPage(from: Int, to: Int) {
+        val list = batchPagesState.value.toMutableList()
+        if (from !in list.indices || to !in list.indices || from == to) return
+        val item = list.removeAt(from)
+        list.add(to, item)
+        batchPagesState.value = list
+        batchSelectedIndexState.intValue = to
     }
 
-    private fun saveCurrentResult() {
-        val bmp = displayedResultBitmap ?: return
+    private fun deleteBatchPage(index: Int) {
+        val list = batchPagesState.value.toMutableList()
+        if (index !in list.indices || list.size <= 1) return
+        val removed = list.removeAt(index)
+        batchPagesState.value = list
+        batchSelectedIndexState.intValue = index.coerceIn(0, list.lastIndex)
+        updateQueueBadge()
+        executor.execute { BatchSessionRepository.deletePageFiles(removed) }
+    }
+
+    private fun saveBatchPageImage(index: Int) {
+        val page = batchPagesState.value.getOrNull(index) ?: return
+        batchBusyState.value = true
         executor.execute {
-            val ok = ScanImageHelper.saveScan(this, bmp)
+            val bmp = BitmapFactory.decodeFile(page.processedImagePath)
+            val ok = if (bmp != null) {
+                try {
+                    ScanImageHelper.saveScan(this, bmp)
+                } finally {
+                    bmp.recycle()
+                }
+            } else {
+                false
+            }
             runOnUiThread {
+                batchBusyState.value = false
                 Toast.makeText(
                     this,
                     getString(if (ok) R.string.status_saved_ok else R.string.status_saved_fail),
@@ -1043,17 +1095,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun shareCurrentResult() {
-        val bmp = displayedResultBitmap ?: return
+    private fun exportBatchToPdfReader() {
+        val pages = batchPagesState.value
+        if (pages.isEmpty()) return
+        val activePage = pages.getOrNull(batchSelectedIndexState.intValue) ?: pages.first()
+        val useA4 = activePage.forceA4
+        val files = pages.map { File(it.processedImagePath) }
+        batchBusyState.value = true
+
         executor.execute {
-            val uri = ScanImageHelper.prepareShareUri(this, bmp) ?: return@execute
-            runOnUiThread {
-                val share = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/jpeg"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val cacheFile = ScanImageHelper.saveImageFilesPdfToCache(this, files, a4Page = useA4)
+            if (cacheFile == null) {
+                runOnUiThread {
+                    batchBusyState.value = false
+                    Toast.makeText(this, getString(R.string.status_pdf_saved_fail), Toast.LENGTH_SHORT).show()
                 }
-                startActivity(Intent.createChooser(share, getString(R.string.action_share)))
+                return@execute
+            }
+            val savedItem = RecentPdfRepository.saveScannedPdf(this, cacheFile, isA4 = useA4, dpiLabel = "200 DPI")
+            val updatedList = RecentPdfRepository.loadAll(this)
+            val targetFile = savedItem?.let { File(it.filePath) } ?: cacheFile
+            BatchSessionRepository.clearSession(this)
+
+            runOnUiThread {
+                batchBusyState.value = false
+                recentPdfsState.value = updatedList
+                batchPagesState.value = emptyList()
+                batchSelectedIndexState.intValue = 0
+                updateQueueBadge()
+                pdfReader.openFile(targetFile) { ok ->
+                    if (ok) {
+                        switchMode(UiMode.PDF_READER)
+                    }
+                }
             }
         }
     }
@@ -1219,11 +1293,13 @@ class MainActivity : ComponentActivity() {
                 val elapsedMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
 
                 lastTrackingState = stabilized.state
-                if (stabilized.state == TrackingState.LOCKED && stabilized.stabilizedQuad != null) {
+                if ((stabilized.state == TrackingState.LOCKED || stabilized.state == TrackingState.HOLDING) &&
+                    stabilized.stabilizedQuad != null
+                ) {
                     trackedHintQuad = stabilized.stabilizedQuad
                     val frameSnap = PinnedFrame(stabilized.stabilizedQuad, w, h, rotation, cropCopy, isMirrored)
                     latestStabilizedFrame = frameSnap
-                    if (framePinMode && pinnedFrame == null) {
+                    if (stabilized.state == TrackingState.LOCKED && framePinMode && pinnedFrame == null) {
                         pinnedFrame = frameSnap
                     }
                 } else if (stabilized.state == TrackingState.SEARCHING) {
@@ -1316,11 +1392,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         pdfReader.closeDocument()
-        capturedSourceBitmap?.recycle(); capturedSourceBitmap = null
-        dewarpedOriginalBitmap?.recycle(); dewarpedOriginalBitmap = null
-        displayedResultBitmap?.recycle(); displayedResultBitmap = null
-        scannedPagesQueue.forEach { if (!it.isRecycled) it.recycle() }
-        scannedPagesQueue.clear()
+        editingRawBitmap?.recycle(); editingRawBitmap = null
+        BatchSessionRepository.clearSession(this)
         executor.shutdown()
     }
 

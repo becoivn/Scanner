@@ -1,5 +1,7 @@
 package com.example.docscan.model
 
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -32,7 +34,7 @@ data class FrameMappingSpec(
 
 /**
  * Pure Kotlin coordinate mapper between CameraX ImageAnalysis buffer coordinates
- * (or still test-photo coordinates) and View coordinates under FILL_CENTER or FIT_CENTER.
+ * (or still test-photo coordinates) and View / captured-Bitmap coordinates.
  */
 object CoordinateMapper {
 
@@ -99,4 +101,72 @@ object CoordinateMapper {
         confidence = quad.confidence,
         sideScores = quad.sideScores
     )
+
+    /**
+     * Maps a quad locked in CameraX [ImageAnalysis] buffer coordinates onto an upright captured
+     * [ImageCapture] Bitmap. Automatically detects whether the captured JPEG represents the full
+     * sensor aspect ratio (standard CameraX behavior even with a UseCaseGroup ViewPort) or was
+     * pre-cropped to [cropBounds], avoiding vertical stretching on tall screens.
+     */
+    fun mapAnalysisQuadToBitmap(
+        quad: DocumentQuad,
+        frameWidth: Int,
+        frameHeight: Int,
+        cropBounds: CropBounds,
+        rotationDegrees: Int,
+        bitmapWidth: Int,
+        bitmapHeight: Int
+    ): DocumentQuad {
+        val normRot = ((rotationDegrees % 360) + 360) % 360
+        val rotFullW = if (normRot == 90 || normRot == 270) frameHeight.toFloat() else frameWidth.toFloat()
+        val rotFullH = if (normRot == 90 || normRot == 270) frameWidth.toFloat() else frameHeight.toFloat()
+        val rotCropW = if (normRot == 90 || normRot == 270) cropBounds.height.toFloat() else cropBounds.width.toFloat()
+        val rotCropH = if (normRot == 90 || normRot == 270) cropBounds.width.toFloat() else cropBounds.height.toFloat()
+
+        val bmpAspect = bitmapWidth.toFloat() / bitmapHeight.coerceAtLeast(1)
+        val fullAspect = rotFullW / rotFullH.coerceAtLeast(1f)
+        val cropAspect = rotCropW / rotCropH.coerceAtLeast(1f)
+
+        val useCrop = abs(bmpAspect - cropAspect) + 0.04f < abs(bmpAspect - fullAspect)
+        val spec = FrameMappingSpec(
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            crop = if (useCrop) cropBounds else CropBounds(0, 0, frameWidth, frameHeight),
+            rotationDegrees = rotationDegrees,
+            viewWidth = bitmapWidth,
+            viewHeight = bitmapHeight,
+            isMirrored = false,
+            scaleMode = if (useCrop) PreviewScaleMode.FILL_CENTER else PreviewScaleMode.FIT_CENTER
+        )
+        return mapQuad(quad, spec).normalizedOrder()
+    }
+
+    /**
+     * Reconciles a still-frame detection with the already-locked live preview quad.
+     * Prevents cold still-frame edge drift or inward vertical shrinkage when the live scanner
+     * already locked accurately onto the document edges.
+     */
+    fun chooseCaptureQuad(
+        mappedLiveQuad: DocumentQuad?,
+        stillQuad: DocumentQuad?,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        isPinned: Boolean
+    ): DocumentQuad? {
+        if (mappedLiveQuad == null) return stillQuad
+        if (isPinned || stillQuad == null) return mappedLiveQuad
+
+        val diag = hypot(bitmapWidth.toFloat(), bitmapHeight.toFloat()).coerceAtLeast(1f)
+        val shiftFrac = stillQuad.maxCornerDistance(mappedLiveQuad) / diag
+        val liveArea = mappedLiveQuad.area().coerceAtLeast(1f)
+        val stillArea = stillQuad.area()
+        val keepsExtent = stillArea >= liveArea * 0.96f && stillArea <= liveArea * 1.08f
+        val comparableConf = stillQuad.confidence >= mappedLiveQuad.confidence - 0.04f
+
+        return if (shiftFrac <= 0.03f && keepsExtent && comparableConf) {
+            stillQuad
+        } else {
+            mappedLiveQuad
+        }
+    }
 }

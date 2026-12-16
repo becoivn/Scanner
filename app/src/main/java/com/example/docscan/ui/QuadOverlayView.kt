@@ -39,20 +39,20 @@ class QuadOverlayView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
 
     private val lockedLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF3B82F6.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2.4f * density
         strokeJoin = Paint.Join.ROUND
     }
     private val cornerBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF20D68A.toInt()
+        color = 0xFF60A5FA.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 4.2f * density
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     private val holdingLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCC7BEBC0.toInt()
+        color = 0xCC93C5FD.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2.1f * density
         strokeJoin = Paint.Join.ROUND
@@ -71,11 +71,11 @@ class QuadOverlayView @JvmOverloads constructor(
         strokeJoin = Paint.Join.ROUND
     }
     private val lockedShade = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x2620D68A
+        color = 0x263B82F6
         style = Paint.Style.FILL
     }
     private val holdingShade = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x167BEBC0
+        color = 0x1693C5FD
         style = Paint.Style.FILL
     }
     private val pinnedLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -100,7 +100,7 @@ class QuadOverlayView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val focusRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFE6FFF4.toInt()
+        color = 0xFFEFF6FF.toInt()
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
     }

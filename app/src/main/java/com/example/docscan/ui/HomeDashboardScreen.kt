@@ -3,6 +3,7 @@ package com.example.docscan.ui
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,47 +20,62 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -75,31 +91,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private val BgCanvas = Color(0xFFF3F6FA)
-private val NavyDark = Color(0xFF0E2235)
-private val NavyTile = Color(0xFF133345)
-private val Emerald = Color(0xFF10B981)
-private val EmeraldDark = Color(0xFF059669)
-private val EmeraldSoft = Color(0xFFDCFCE7)
-private val RedBadgeBg = Color(0xFFFEE2E2)
-private val RedBadgeText = Color(0xFFDC2626)
-private val TextPrimary = Color(0xFF0F172A)
-private val TextSecondary = Color(0xFF64748B)
-private val BorderSoft = Color(0xFFE2E8F0)
-private val TagBg = Color(0xFFEBF0F5)
-
 @Composable
 fun HomeDashboardScreen(
     recentPdfs: List<RecentPdfItem>,
-    onStartAiScan: () -> Unit,
+    onStartCameraScan: () -> Unit,
+    onPickBatchPhotos: () -> Unit,
     onOpenPdfPicker: () -> Unit,
-    onPickPhotoToPdf: () -> Unit,
-    onStartCameraA4: () -> Unit,
     onOpenRecentPdf: (RecentPdfItem) -> Unit,
     onShareRecentPdf: (RecentPdfItem) -> Unit,
     onDownloadRecentPdf: (RecentPdfItem) -> Unit,
     onDeleteRecentPdf: (RecentPdfItem) -> Unit
 ) {
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var searchVisible by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showInfoDialog by remember { mutableStateOf(false) }
@@ -112,149 +115,209 @@ fun HomeDashboardScreen(
         }
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = BgCanvas
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing),
-            contentAlignment = Alignment.TopCenter
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 600.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                item {
-                    HeaderSection(
-                        onSearchClick = {
-                            searchVisible = !searchVisible
-                            if (!searchVisible) searchQuery = ""
-                        },
-                        onInfoClick = { showInfoDialog = true }
+    DocScanTheme {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            floatingActionButton = {
+                ExtendedFloatingActionButton(
+                    onClick = onStartCameraScan,
+                    containerColor = StudioPalette.Cobalt,
+                    contentColor = Color.White,
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.testTag("fab_scan_document")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DocumentScanner,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_scan_fab),
+                        style = MaterialTheme.typography.labelLarge
                     )
                 }
+            },
+            bottomBar = {
+                NavigationBar(
+                    containerColor = StudioPalette.CardWhite,
+                    tonalElevation = 0.dp,
+                    windowInsets = WindowInsets.navigationBars
+                ) {
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = {
+                            Icon(
+                                imageVector = if (selectedTab == 0) Icons.Rounded.Description else Icons.Outlined.Description,
+                                contentDescription = stringResource(R.string.nav_documents)
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_documents)) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = StudioPalette.Cobalt,
+                            selectedTextColor = StudioPalette.Cobalt,
+                            indicatorColor = StudioPalette.CobaltSoft
+                        ),
+                        modifier = Modifier.testTag("nav_tab_documents")
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = {
+                            Icon(
+                                imageVector = if (selectedTab == 1) Icons.AutoMirrored.Rounded.MenuBook else Icons.AutoMirrored.Outlined.MenuBook,
+                                contentDescription = stringResource(R.string.nav_reader)
+                            )
+                        },
+                        label = { Text(stringResource(R.string.nav_reader)) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = StudioPalette.Cobalt,
+                            selectedTextColor = StudioPalette.Cobalt,
+                            indicatorColor = StudioPalette.CobaltSoft
+                        ),
+                        modifier = Modifier.testTag("nav_tab_reader")
+                    )
+                }
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 620.dp),
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 92.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    item {
+                        StudioTopHeader(
+                            onSearchClick = {
+                                searchVisible = !searchVisible
+                                if (!searchVisible) searchQuery = ""
+                            },
+                            onInfoClick = { showInfoDialog = true }
+                        )
+                    }
 
-                item {
-                    AnimatedVisibility(visible = searchVisible) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("home_search_input"),
-                            placeholder = { Text(stringResource(R.string.home_search_files_hint)) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            trailingIcon = {
-                                IconButton(onClick = {
-                                    searchQuery = ""
-                                    searchVisible = false
-                                }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Close,
-                                        contentDescription = stringResource(R.string.pdf_close)
-                                    )
+                    item {
+                        AnimatedVisibility(visible = searchVisible) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("home_search_input"),
+                                placeholder = { Text(stringResource(R.string.home_search_files_hint)) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        searchQuery = ""
+                                        searchVisible = false
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Close,
+                                            contentDescription = stringResource(R.string.pdf_close)
+                                        )
+                                    }
                                 }
-                            }
-                        )
-                    }
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        HeroAiScanCard(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("hero_ai_scan_card"),
-                            onClick = onStartAiScan
-                        )
-                        HeroOpenPdfCard(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("hero_open_pdf_card"),
-                            onClick = onOpenPdfPicker
-                        )
-                    }
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        QuickPillButton(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("quick_pick_photo_btn"),
-                            icon = Icons.Outlined.Image,
-                            label = stringResource(R.string.home_pick_to_pdf),
-                            onClick = onPickPhotoToPdf
-                        )
-                        QuickPillButton(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("quick_camera_a4_btn"),
-                            icon = Icons.Outlined.PhotoCamera,
-                            label = stringResource(R.string.home_camera_a4),
-                            onClick = onStartCameraA4
-                        )
-                    }
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.home_recent_title),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = TagBg
-                        ) {
-                            Text(
-                                text = stringResource(R.string.home_files_count, filteredPdfs.size),
-                                fontSize = 12.sp,
-                                color = TextSecondary,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
                     }
-                }
 
-                if (filteredPdfs.isEmpty()) {
+                    if (selectedTab == 0) {
+                        item {
+                            CobaltScanBanner(
+                                onClick = onStartCameraScan,
+                                modifier = Modifier.testTag("hero_camera_scan_banner")
+                            )
+                        }
+
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                StudioTileAction(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("action_batch_photos_tile"),
+                                    icon = Icons.Outlined.AddPhotoAlternate,
+                                    iconBg = StudioPalette.TerracottaSoft,
+                                    iconTint = StudioPalette.Terracotta,
+                                    title = stringResource(R.string.studio_batch_title),
+                                    subtitle = stringResource(R.string.studio_batch_subtitle),
+                                    onClick = onPickBatchPhotos
+                                )
+                                StudioTileAction(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("action_open_pdf_tile"),
+                                    icon = Icons.Outlined.FolderOpen,
+                                    iconBg = StudioPalette.TealSoft,
+                                    iconTint = StudioPalette.TealAccent,
+                                    title = stringResource(R.string.studio_open_pdf_title),
+                                    subtitle = stringResource(R.string.studio_open_pdf_subtitle),
+                                    onClick = onOpenPdfPicker
+                                )
+                            }
+                        }
+                    } else {
+                        item {
+                            ReaderHubBanner(
+                                onPickPdf = onOpenPdfPicker,
+                                modifier = Modifier.testTag("reader_pick_pdf_btn")
+                            )
+                        }
+                    }
+
                     item {
-                        EmptyRecentCard()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.home_recent_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = StudioPalette.InkPrimary
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = StudioPalette.CardMuted
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.home_files_count, filteredPdfs.size),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioPalette.InkSecondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
-                } else {
-                    items(filteredPdfs, key = { it.id }) { item ->
-                        RecentPdfCard(
-                            item = item,
-                            onOpen = { onOpenRecentPdf(item) },
-                            onShare = { onShareRecentPdf(item) },
-                            onDownload = { onDownloadRecentPdf(item) },
-                            onDelete = { onDeleteRecentPdf(item) }
-                        )
-                    }
-                }
 
-                item {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    if (filteredPdfs.isEmpty()) {
+                        item {
+                            EmptyLibraryCard()
+                        }
+                    } else {
+                        items(filteredPdfs, key = { it.id }) { item ->
+                            RecentPdfCard(
+                                item = item,
+                                onOpen = { onOpenRecentPdf(item) },
+                                onShare = { onShareRecentPdf(item) },
+                                onDownload = { onDownloadRecentPdf(item) },
+                                onDelete = { onDeleteRecentPdf(item) }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -265,11 +328,11 @@ fun HomeDashboardScreen(
             onDismissRequest = { showInfoDialog = false },
             title = { Text(stringResource(R.string.home_brand_title), fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.home_brand_subtitle))
                     Text(
                         stringResource(R.string.home_open_source_note),
-                        color = EmeraldDark,
+                        color = StudioPalette.Cobalt,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -284,38 +347,43 @@ fun HomeDashboardScreen(
 }
 
 @Composable
-private fun HeaderSection(
+private fun StudioTopHeader(
     onSearchClick: () -> Unit,
     onInfoClick: () -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StudioPalette.Cobalt,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.DocumentScanner,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = stringResource(R.string.home_brand_title),
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary,
-                    letterSpacing = (-0.5).sp
-                )
-                Spacer(modifier = Modifier.width(7.dp))
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(Emerald)
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = StudioPalette.InkPrimary
                 )
             }
-            Spacer(modifier = Modifier.height(3.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = stringResource(R.string.home_brand_subtitle),
-                fontSize = 12.5.sp,
-                color = TextSecondary,
-                lineHeight = 17.sp
+                style = MaterialTheme.typography.bodyMedium,
+                color = StudioPalette.InkSecondary
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -326,7 +394,7 @@ private fun HeaderSection(
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = stringResource(R.string.pdf_search),
-                    tint = TextPrimary
+                    tint = StudioPalette.InkPrimary
                 )
             }
             IconButton(
@@ -336,7 +404,7 @@ private fun HeaderSection(
                 Icon(
                     imageVector = Icons.Outlined.Info,
                     contentDescription = stringResource(R.string.home_info_desc),
-                    tint = EmeraldDark
+                    tint = StudioPalette.Cobalt
                 )
             }
         }
@@ -344,72 +412,137 @@ private fun HeaderSection(
 }
 
 @Composable
-private fun HeroAiScanCard(
+private fun CobaltScanBanner(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(24.dp),
+        color = Color.Transparent,
+        shadowElevation = 4.dp
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(StudioPalette.Cobalt, StudioPalette.CobaltDeep)
+                    )
+                )
+        ) {
+            // Subtle decorative document corner geometry
+            Canvas(
+                modifier = Modifier
+                    .matchParentSize()
+            ) {
+                val r = size.height * 0.42f
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.08f),
+                    radius = r,
+                    center = Offset(size.width * 0.90f, size.height * 0.22f)
+                )
+                val docW = 76f
+                val docH = 98f
+                val dx = size.width - docW - 26f
+                val dy = size.height - docH - 18f
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.14f),
+                    topLeft = Offset(dx, dy),
+                    size = Size(docW, docH),
+                    cornerRadius = CornerRadius(14f, 14f),
+                    style = Stroke(width = 3f)
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.White.copy(alpha = 0.18f)
+                ) {
+                    Text(
+                        text = stringResource(R.string.studio_hero_badge),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = stringResource(R.string.studio_hero_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Color.White
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = stringResource(R.string.studio_hero_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.86f),
+                    modifier = Modifier.fillMaxWidth(0.86f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioTileAction(
     modifier: Modifier = Modifier,
+    icon: ImageVector,
+    iconBg: Color,
+    iconTint: Color,
+    title: String,
+    subtitle: String,
     onClick: () -> Unit
 ) {
     Surface(
         modifier = modifier
-            .height(176.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(22.dp),
-        color = NavyDark,
-        shadowElevation = 4.dp
+        shape = RoundedCornerShape(20.dp),
+        color = StudioPalette.CardWhite,
+        border = BorderStroke(1.dp, StudioPalette.Hairline),
+        shadowElevation = 1.dp
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(iconBg),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(NavyTile),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = Emerald,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = NavyTile
-                ) {
-                    Text(
-                        text = stringResource(R.string.home_ai_badge),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Emerald,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(22.dp)
+                )
             }
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = stringResource(R.string.home_ai_title),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = StudioPalette.InkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = stringResource(R.string.home_ai_subtitle),
-                    fontSize = 12.sp,
-                    color = Color(0xFF9FB1C3),
-                    lineHeight = 16.sp,
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioPalette.InkSecondary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -419,155 +552,121 @@ private fun HeroAiScanCard(
 }
 
 @Composable
-private fun HeroOpenPdfCard(
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+private fun ReaderHubBanner(
+    onPickPdf: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier
-            .height(176.dp)
+            .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
-            .clickable(onClick = onClick),
+            .clickable(onClick = onPickPdf),
         shape = RoundedCornerShape(22.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, BorderSoft),
+        color = StudioPalette.CardWhite,
+        border = BorderStroke(1.dp, StudioPalette.Hairline),
         shadowElevation = 2.dp
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween
+                .fillMaxWidth()
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(46.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(EmeraldSoft),
+                        .background(StudioPalette.CobaltSoft),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.FolderOpen,
                         contentDescription = null,
-                        tint = EmeraldDark,
-                        modifier = Modifier.size(22.dp)
+                        tint = StudioPalette.Cobalt,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = RedBadgeBg
+                    color = StudioPalette.Cobalt
                 ) {
-                    Text(
-                        text = stringResource(R.string.home_pdf_badge),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = RedBadgeText,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(R.string.reader_pick_device_pdf),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                 }
             }
-            Column {
-                Text(
-                    text = stringResource(R.string.home_pdf_title),
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.home_pdf_subtitle),
-                    fontSize = 12.sp,
-                    color = TextSecondary,
-                    lineHeight = 16.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun QuickPillButton(
-    modifier: Modifier = Modifier,
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit
-) {
-    Surface(
-        modifier = modifier
-            .height(50.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, BorderSoft)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = EmeraldDark,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = label,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                text = stringResource(R.string.reader_hub_title),
+                style = MaterialTheme.typography.titleLarge,
+                color = StudioPalette.InkPrimary
+            )
+            Text(
+                text = stringResource(R.string.reader_hub_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = StudioPalette.InkSecondary
             )
         }
     }
 }
 
 @Composable
-private fun EmptyRecentCard() {
+private fun EmptyLibraryCard() {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, BorderSoft)
+        shape = RoundedCornerShape(22.dp),
+        color = StudioPalette.CardWhite,
+        border = BorderStroke(1.dp, StudioPalette.Hairline)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 22.dp, horizontal = 16.dp),
+                .padding(vertical = 28.dp, horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Icon(
-                imageVector = Icons.Outlined.PictureAsPdf,
-                contentDescription = null,
-                tint = TextSecondary,
-                modifier = Modifier.size(34.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(58.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(StudioPalette.CobaltSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PictureAsPdf,
+                    contentDescription = null,
+                    tint = StudioPalette.Cobalt,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = stringResource(R.string.home_empty_title),
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary
+                style = MaterialTheme.typography.titleMedium,
+                color = StudioPalette.InkPrimary
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = stringResource(R.string.home_empty_subtitle),
-                fontSize = 12.sp,
-                color = TextSecondary
+                style = MaterialTheme.typography.bodyMedium,
+                color = StudioPalette.InkSecondary
             )
         }
     }
@@ -595,8 +694,8 @@ private fun RecentPdfCard(
             .clickable(onClick = onOpen)
             .testTag("recent_pdf_card_${item.id}"),
         shape = RoundedCornerShape(20.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, BorderSoft),
+        color = StudioPalette.CardWhite,
+        border = BorderStroke(1.dp, StudioPalette.Hairline),
         shadowElevation = 1.dp
     ) {
         Row(
@@ -607,10 +706,10 @@ private fun RecentPdfCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 62.dp, height = 84.dp)
+                    .size(width = 60.dp, height = 82.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color.White)
-                    .border(1.dp, BorderSoft, RoundedCornerShape(10.dp)),
+                    .background(StudioPalette.PaperBg)
+                    .border(1.dp, StudioPalette.Hairline, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 val bmp = thumbnail
@@ -625,7 +724,7 @@ private fun RecentPdfCard(
                     Icon(
                         imageVector = Icons.Outlined.PictureAsPdf,
                         contentDescription = null,
-                        tint = EmeraldDark
+                        tint = StudioPalette.Cobalt
                     )
                 }
             }
@@ -635,9 +734,9 @@ private fun RecentPdfCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.displayName,
+                    style = MaterialTheme.typography.titleMedium,
                     fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
+                    color = StudioPalette.InkPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -646,7 +745,7 @@ private fun RecentPdfCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    SmallTagChip(item.primaryTag)
+                    SmallTagChip(item.primaryTag, highlighted = true)
                     if (!item.secondaryTag.isNullOrBlank()) {
                         SmallTagChip(item.secondaryTag)
                     }
@@ -655,8 +754,8 @@ private fun RecentPdfCard(
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = "${RecentPdfRepository.formatTimestamp(item.createdAtMs)} • ${RecentPdfRepository.formatBytes(item.sizeBytes)}",
-                    fontSize = 11.5.sp,
-                    color = TextSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioPalette.InkSecondary,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -667,7 +766,7 @@ private fun RecentPdfCard(
                     Icon(
                         imageVector = Icons.Outlined.Share,
                         contentDescription = stringResource(R.string.action_share),
-                        tint = EmeraldDark
+                        tint = StudioPalette.Cobalt
                     )
                 }
                 Row {
@@ -675,14 +774,14 @@ private fun RecentPdfCard(
                         Icon(
                             imageVector = Icons.Outlined.FileDownload,
                             contentDescription = stringResource(R.string.pdf_save),
-                            tint = TextSecondary
+                            tint = StudioPalette.InkSecondary
                         )
                     }
                     IconButton(onClick = onDelete) {
                         Icon(
                             imageVector = Icons.Outlined.DeleteOutline,
                             contentDescription = stringResource(R.string.pdf_delete_page),
-                            tint = RedBadgeText
+                            tint = StudioPalette.Danger
                         )
                     }
                 }
@@ -692,18 +791,17 @@ private fun RecentPdfCard(
 }
 
 @Composable
-private fun SmallTagChip(text: String) {
+private fun SmallTagChip(text: String, highlighted: Boolean = false) {
     Surface(
         shape = RoundedCornerShape(7.dp),
-        color = TagBg
+        color = if (highlighted) StudioPalette.CobaltSoft else StudioPalette.CardMuted
     ) {
         Text(
             text = text,
+            style = MaterialTheme.typography.labelSmall,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            color = TextSecondary,
+            color = if (highlighted) StudioPalette.Cobalt else StudioPalette.InkSecondary,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
         )
     }
 }
-

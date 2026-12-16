@@ -141,6 +141,87 @@ class DocumentDetectorTest {
         assertTrue("Tracked corner error too high: $err px", err <= 6.0f)
     }
 
+    @Test
+    fun `detects topmost centered A4 document lying over messy overlapping sheets`() {
+        val w = 640
+        val h = 480
+        // Two messy tilted papers stacked underneath with darker/warm paper tones
+        val underSheet1 = rotatedRectQuad(cx = 265f, cy = 260f, rw = 260f, rh = 340f, angleDeg = -24f)
+        val underSheet2 = rotatedRectQuad(cx = 390f, cy = 215f, rw = 250f, rh = 330f, angleDeg = 31f)
+        // Main topmost A4 portrait document centered in the camera frame (~1.414 aspect ratio)
+        val topA4 = rotatedRectQuad(cx = 322f, cy = 240f, rw = 226f, rh = 320f, angleDeg = 4f)
+
+        val buf = ByteArray(w * h) { 52.toByte() }
+        paintLayer(buf, w, h, underSheet1, luma = 175, withText = false)
+        paintLayer(buf, w, h, underSheet2, luma = 192, withText = false)
+        paintLayer(buf, w, h, topA4, luma = 236, withText = true)
+
+        val result = detector.detect(buf, w, h, rowStride = w, pixelStride = 1)
+        assertNotNull("Expected topmost centered A4 document over messy stack", result)
+        val err = meanCornerError(topA4, result!!.quad)
+        assertTrue("Topmost A4 corner error too high ($err px), quad=${result.quad}", err <= 7.5f)
+    }
+
+    @Test
+    fun `detects A4 landscape document accurately amid cluttered desk items`() {
+        val w = 640
+        val h = 480
+        val deskFolder = rotatedRectQuad(cx = 165f, cy = 175f, rw = 180f, rh = 220f, angleDeg = -18f)
+        // A4 landscape sheet (325 x 230 => ratio 1.413)
+        val topLandscapeA4 = rotatedRectQuad(cx = 330f, cy = 244f, rw = 325f, rh = 230f, angleDeg = -5f)
+
+        val buf = ByteArray(w * h) { 58.toByte() }
+        paintLayer(buf, w, h, deskFolder, luma = 165, withText = false)
+        paintLayer(buf, w, h, topLandscapeA4, luma = 232, withText = true)
+
+        val result = detector.detect(buf, w, h, rowStride = w, pixelStride = 1)
+        assertNotNull("Expected A4 landscape document", result)
+        val err = meanCornerError(topLandscapeA4, result!!.quad)
+        assertTrue("A4 landscape corner error too high ($err px)", err <= 7.5f)
+    }
+
+    @Test
+    fun `prefers centered A4 document over off-center square background clutter`() {
+        val w = 640
+        val h = 480
+        val offCenterSquare = rotatedRectQuad(cx = 115f, cy = 240f, rw = 155f, rh = 155f, angleDeg = 0f)
+        val centerA4 = rotatedRectQuad(cx = 345f, cy = 240f, rw = 212f, rh = 300f, angleDeg = 3f)
+
+        val buf = ByteArray(w * h) { 55.toByte() }
+        paintLayer(buf, w, h, offCenterSquare, luma = 228, withText = false)
+        paintLayer(buf, w, h, centerA4, luma = 230, withText = true)
+
+        val result = detector.detect(buf, w, h, rowStride = w, pixelStride = 1)
+        assertNotNull("Expected centered A4 document", result)
+        val err = meanCornerError(centerA4, result!!.quad)
+        assertTrue("Expected centered A4 instead of off-center square clutter, err=$err", err <= 7.0f)
+    }
+
+    private fun paintLayer(
+        buf: ByteArray,
+        w: Int,
+        h: Int,
+        quad: DocumentQuad,
+        luma: Int,
+        withText: Boolean
+    ) {
+        val pts = quad.points()
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if (pointInConvexQuad(x + 0.5f, y + 0.5f, pts)) {
+                    var v = luma
+                    if (withText && y % 22 in 8..11 && x % 90 in 18..74) {
+                        if (minEdgeDistance(x.toFloat(), y.toFloat(), pts) > 22f) {
+                            v = (luma - 105).coerceAtLeast(30)
+                        }
+                    }
+                    buf[row + x] = v.coerceIn(0, 255).toByte()
+                }
+            }
+        }
+    }
+
     private fun rotatedRectQuad(cx: Float, cy: Float, rw: Float, rh: Float, angleDeg: Float): DocumentQuad {
         val rad = Math.toRadians(angleDeg.toDouble())
         val c = cos(rad).toFloat()
