@@ -1,6 +1,6 @@
 {
-  "name": "DocScan",
-  "description": "Real-time Android document edge detector using CameraX and pure Kotlin computer vision.",
+  "name": "DNScanner",
+  "description": "DNScanner — Quét & Đọc PDF thông minh, tự động bắt mép và làm phẳng tài liệu.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

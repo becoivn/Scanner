@@ -79,12 +79,14 @@ object RecentPdfRepository {
         context: Context,
         sourcePdfFile: File,
         isA4: Boolean,
-        dpiLabel: String = "200 DPI"
+        dpiLabel: String = "A4 · Nét",
+        customDisplayName: String? = null
     ): RecentPdfItem? {
         if (!sourcePdfFile.exists()) return null
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val prefix = if (isA4) "TaiLieu_A4_" else "TaiLieu_"
-        val name = "$prefix$stamp.pdf"
+        val existingNames = loadAll(context).map { it.displayName }
+        val name = customDisplayName?.takeIf { it.isNotBlank() }?.let {
+            if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf"
+        } ?: PdfNameFormatter.nextFileName(context, existingNames)
         return persistCopy(
             context = context,
             copyAction = { dest -> sourcePdfFile.copyTo(dest, overwrite = true) },
@@ -96,9 +98,10 @@ object RecentPdfRepository {
 
     @Synchronized
     fun importOpenedPdf(context: Context, uri: Uri): RecentPdfItem? {
+        val existingNames = loadAll(context).map { it.displayName }
         val resolvedName = resolveFileName(context, uri)
             ?.takeIf { it.isNotBlank() }
-            ?: "TaiLieu_${SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())}.pdf"
+            ?: PdfNameFormatter.nextFileName(context, existingNames)
         val cleanName = if (resolvedName.endsWith(".pdf", ignoreCase = true)) resolvedName else "$resolvedName.pdf"
         return persistCopy(
             context = context,

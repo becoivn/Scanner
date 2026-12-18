@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -11,7 +12,10 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.util.Log
 import android.util.Size
 import android.view.Gravity
@@ -52,6 +56,7 @@ import com.example.docscan.engine.BatchSessionRepository
 import com.example.docscan.engine.DocumentDetector
 import com.example.docscan.engine.LiveQuadStabilizer
 import com.example.docscan.engine.MotionEstimator
+import com.example.docscan.engine.PdfNameFormatter
 import com.example.docscan.engine.RecentPdfItem
 import com.example.docscan.engine.RecentPdfRepository
 import com.example.docscan.engine.ScanFilterMode
@@ -126,10 +131,15 @@ class MainActivity : ComponentActivity() {
     private var boundViewHeight = 0
 
     // Batch & crop state
+    private data class DeletedBatchEntry(val originalIndex: Int, val page: BatchPage)
     private val batchPagesState = mutableStateOf<List<BatchPage>>(emptyList())
     private val batchSelectedIndexState = mutableIntStateOf(0)
     private val batchImportProgressState = mutableStateOf<Pair<Int, Int>?>(null)
     private val batchBusyState = mutableStateOf(false)
+    private val undoDeleteCountState = mutableIntStateOf(0)
+    private val pendingUndoDelete = ArrayList<DeletedBatchEntry>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val commitUndoRunnable = Runnable { commitPendingUndoDeletes() }
     private var appendOnNextPhotoPick = false
     private var editingCropPageIndex = -1
     private var editingFromBatchStudio = false
@@ -138,6 +148,7 @@ class MainActivity : ComponentActivity() {
 
     private val recentPdfsState = mutableStateOf<List<RecentPdfItem>>(emptyList())
     private var pendingDownloadSourceFile: File? = null
+    private var pendingDownloadDisplayName: String? = null
 
     // UI layers
     private lateinit var homeComposeView: ComposeView
@@ -189,7 +200,7 @@ class MainActivity : ComponentActivity() {
                     val refreshed = RecentPdfRepository.loadAll(this)
                     runOnUiThread {
                         recentPdfsState.value = refreshed
-                        pdfReader.openFile(File(imported.filePath)) { ok ->
+                        pdfReader.openFile(File(imported.filePath), titleHint = imported.displayName) { ok ->
                             if (ok) switchMode(UiMode.PDF_READER)
                         }
                     }
@@ -212,21 +223,32 @@ class MainActivity : ComponentActivity() {
 
     private val exportRecentPdfLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         val srcFile = pendingDownloadSourceFile
+        val fallbackName = pendingDownloadDisplayName ?: srcFile?.name ?: "Pdf_DNScanner.pdf"
         pendingDownloadSourceFile = null
+        pendingDownloadDisplayName = null
         if (uri != null && srcFile != null && srcFile.exists()) {
             executor.execute {
                 val ok = runCatching {
                     contentResolver.openOutputStream(uri)?.use { out ->
                         srcFile.inputStream().use { input -> input.copyTo(out) }
-                    }
+                    } ?: return@runCatching false
                     true
                 }.getOrDefault(false)
+                val resolvedName = runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallbackName
+                val shareUri = if (ok) prepareNamedPdfShareUri(srcFile, resolvedName) else null
                 runOnUiThread {
                     Toast.makeText(
                         this,
                         getString(if (ok) R.string.status_pdf_saved_ok else R.string.status_pdf_saved_fail),
                         Toast.LENGTH_SHORT
                     ).show()
+                    if (shareUri != null) {
+                        launchPdfShareChooser(shareUri, resolvedName)
+                    }
                 }
             }
         }
@@ -311,7 +333,7 @@ class MainActivity : ComponentActivity() {
                     onOpenRecentPdf = { item ->
                         val f = File(item.filePath)
                         if (f.exists()) {
-                            pdfReader.openFile(f) { ok ->
+                            pdfReader.openFile(f, titleHint = item.displayName) { ok ->
                                 if (ok) switchMode(UiMode.PDF_READER)
                             }
                         } else {
@@ -320,18 +342,18 @@ class MainActivity : ComponentActivity() {
                     },
                     onShareRecentPdf = { item ->
                         val f = File(item.filePath)
-                        val uri = ScanImageHelper.preparePdfShareUri(this@MainActivity, f)
-                        if (uri != null) {
-                            val share = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/pdf"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (f.exists()) {
+                            executor.execute {
+                                val uri = prepareNamedPdfShareUri(f, item.displayName)
+                                if (uri != null) {
+                                    runOnUiThread { launchPdfShareChooser(uri, item.displayName) }
+                                }
                             }
-                            startActivity(Intent.createChooser(share, getString(R.string.action_share)))
                         }
                     },
                     onDownloadRecentPdf = { item ->
                         pendingDownloadSourceFile = File(item.filePath)
+                        pendingDownloadDisplayName = item.displayName
                         exportRecentPdfLauncher.launch(item.displayName)
                     },
                     onDeleteRecentPdf = { item ->
@@ -358,6 +380,7 @@ class MainActivity : ComponentActivity() {
                     selectedIndex = batchSelectedIndexState.intValue,
                     importProgress = batchImportProgressState.value,
                     isBusy = batchBusyState.value,
+                    undoDeleteCount = undoDeleteCountState.intValue,
                     onSelectPage = { idx ->
                         batchSelectedIndexState.intValue = idx.coerceIn(0, (batchPagesState.value.size - 1).coerceAtLeast(0))
                     },
@@ -388,6 +411,8 @@ class MainActivity : ComponentActivity() {
                     },
                     onMovePage = { from, to -> moveBatchPage(from, to) },
                     onDeletePage = { idx -> deleteBatchPage(idx) },
+                    onDeletePages = { ids -> deleteBatchPagesByIds(ids) },
+                    onUndoDelete = { undoBatchDelete() },
                     onSaveSingleImage = { idx -> saveBatchPageImage(idx) },
                     onExportPdf = { exportBatchToPdfReader() }
                 )
@@ -680,6 +705,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearBatchSession() {
+        mainHandler.removeCallbacks(commitUndoRunnable)
+        pendingUndoDelete.clear()
+        undoDeleteCountState.intValue = 0
         batchPagesState.value = emptyList()
         batchSelectedIndexState.intValue = 0
         batchImportProgressState.value = null
@@ -1084,13 +1112,79 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deleteBatchPage(index: Int) {
-        val list = batchPagesState.value.toMutableList()
-        if (index !in list.indices || list.size <= 1) return
-        val removed = list.removeAt(index)
-        batchPagesState.value = list
-        batchSelectedIndexState.intValue = index.coerceIn(0, list.lastIndex)
+        val page = batchPagesState.value.getOrNull(index) ?: return
+        deleteBatchPagesByIds(setOf(page.id))
+    }
+
+    private fun deleteBatchPagesByIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val current = batchPagesState.value
+        val removedEntries = ArrayList<DeletedBatchEntry>()
+        val remaining = ArrayList<BatchPage>(current.size)
+        current.forEachIndexed { idx, page ->
+            if (page.id in ids) {
+                removedEntries.add(DeletedBatchEntry(idx, page))
+            } else {
+                remaining.add(page)
+            }
+        }
+        if (removedEntries.isEmpty()) return
+
+        // Flush any previous undo buffer permanently before recording this deletion
+        commitPendingUndoDeletes()
+
+        batchPagesState.value = remaining
+        if (remaining.isEmpty()) {
+            batchSelectedIndexState.intValue = 0
+            updateQueueBadge()
+            val filesToRemove = removedEntries.map { it.page }
+            executor.execute { filesToRemove.forEach { BatchSessionRepository.deletePageFiles(it) } }
+            Toast.makeText(this, R.string.batch_deleted_retake, Toast.LENGTH_SHORT).show()
+            openCameraMode()
+            return
+        }
+
+        val firstRemovedIdx = removedEntries.minOf { it.originalIndex }
+        batchSelectedIndexState.intValue = firstRemovedIdx.coerceIn(0, remaining.lastIndex)
         updateQueueBadge()
-        executor.execute { BatchSessionRepository.deletePageFiles(removed) }
+
+        pendingUndoDelete.addAll(removedEntries)
+        undoDeleteCountState.intValue = removedEntries.size
+        mainHandler.removeCallbacks(commitUndoRunnable)
+        mainHandler.postDelayed(commitUndoRunnable, 4500L)
+    }
+
+    private fun undoBatchDelete() {
+        mainHandler.removeCallbacks(commitUndoRunnable)
+        if (pendingUndoDelete.isEmpty()) {
+            undoDeleteCountState.intValue = 0
+            return
+        }
+        val restored = batchPagesState.value.toMutableList()
+        val sorted = pendingUndoDelete.sortedBy { it.originalIndex }
+        var firstIdx = 0
+        sorted.forEachIndexed { i, entry ->
+            val insertAt = entry.originalIndex.coerceIn(0, restored.size)
+            if (i == 0) firstIdx = insertAt
+            restored.add(insertAt, entry.page)
+        }
+        pendingUndoDelete.clear()
+        undoDeleteCountState.intValue = 0
+        batchPagesState.value = restored
+        batchSelectedIndexState.intValue = firstIdx.coerceIn(0, restored.lastIndex)
+        updateQueueBadge()
+    }
+
+    private fun commitPendingUndoDeletes() {
+        mainHandler.removeCallbacks(commitUndoRunnable)
+        if (pendingUndoDelete.isEmpty()) {
+            undoDeleteCountState.intValue = 0
+            return
+        }
+        val snapshot = pendingUndoDelete.map { it.page }
+        pendingUndoDelete.clear()
+        undoDeleteCountState.intValue = 0
+        executor.execute { snapshot.forEach { BatchSessionRepository.deletePageFiles(it) } }
     }
 
     private fun saveBatchPageImage(index: Int) {
@@ -1119,6 +1213,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun exportBatchToPdfReader() {
+        commitPendingUndoDeletes()
         val pages = batchPagesState.value
         if (pages.isEmpty()) return
         val activePage = pages.getOrNull(batchSelectedIndexState.intValue) ?: pages.first()
@@ -1127,7 +1222,14 @@ class MainActivity : ComponentActivity() {
         batchBusyState.value = true
 
         executor.execute {
-            val cacheFile = ScanImageHelper.saveImageFilesPdfToCache(this, files, a4Page = useA4)
+            val existingNames = RecentPdfRepository.loadAll(this).map { it.displayName }
+            val pdfFileName = PdfNameFormatter.nextFileName(this, existingNames)
+            val cacheFile = ScanImageHelper.saveImageFilesPdfToCache(
+                context = this,
+                imageFiles = files,
+                a4Page = useA4,
+                fileName = pdfFileName
+            )
             if (cacheFile == null) {
                 runOnUiThread {
                     batchBusyState.value = false
@@ -1135,7 +1237,13 @@ class MainActivity : ComponentActivity() {
                 }
                 return@execute
             }
-            val savedItem = RecentPdfRepository.saveScannedPdf(this, cacheFile, isA4 = useA4, dpiLabel = "A4 · Nét")
+            val savedItem = RecentPdfRepository.saveScannedPdf(
+                context = this,
+                sourcePdfFile = cacheFile,
+                isA4 = useA4,
+                dpiLabel = "A4 · Nét",
+                customDisplayName = pdfFileName
+            )
             val updatedList = RecentPdfRepository.loadAll(this)
             val targetFile = savedItem?.let { File(it.filePath) } ?: cacheFile
             BatchSessionRepository.clearSession(this)
@@ -1146,7 +1254,7 @@ class MainActivity : ComponentActivity() {
                 batchPagesState.value = emptyList()
                 batchSelectedIndexState.intValue = 0
                 updateQueueBadge()
-                pdfReader.openFile(targetFile) { ok ->
+                pdfReader.openFile(targetFile, titleHint = pdfFileName) { ok ->
                     if (ok) {
                         switchMode(UiMode.PDF_READER)
                     }
@@ -1414,13 +1522,43 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(commitUndoRunnable)
+        pendingUndoDelete.clear()
         pdfReader.closeDocument()
         editingRawBitmap?.recycle(); editingRawBitmap = null
         BatchSessionRepository.clearSession(this)
         executor.shutdown()
     }
 
+    private fun prepareNamedPdfShareUri(sourceFile: File, rawName: String): Uri? {
+        val cleanName = rawName
+            .substringAfterLast('/')
+            .trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .ifBlank { "Pdf_DNScanner.pdf" }
+            .let { if (it.endsWith(".pdf", ignoreCase = true)) it else "$it.pdf" }
+        return runCatching {
+            val sharedDir = File(cacheDir, "shared").apply { mkdirs() }
+            val namedFile = File(sharedDir, cleanName)
+            sourceFile.copyTo(namedFile, overwrite = true)
+            ScanImageHelper.preparePdfShareUri(this, namedFile)
+        }.getOrNull()
+    }
+
+    private fun launchPdfShareChooser(uri: Uri, fileName: String) {
+        val cleanName = if (fileName.endsWith(".pdf", ignoreCase = true)) fileName else "$fileName.pdf"
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, cleanName)
+            putExtra(Intent.EXTRA_SUBJECT, cleanName.substringBeforeLast('.'))
+            clipData = ClipData.newRawUri(cleanName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(share, getString(R.string.action_share)))
+    }
+
     companion object {
-        private const val TAG = "DocScanMain"
+        private const val TAG = "DNScannerMain"
     }
 }

@@ -1,10 +1,12 @@
 package com.example.docscan.ui
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.RectF
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -233,8 +235,7 @@ class PdfReaderController(
         }
         saveBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.pdf_save), density, 0xFF2553E8.toInt()).apply {
             setOnClickListener {
-                val base = engine.displayTitle.substringBeforeLast('.').ifBlank { "DocScan" }
-                onRequestSavePdf("${base}_edited.pdf")
+                onRequestSavePdf(resolveCleanPdfName(engine.displayTitle))
             }
         }
         shareBtn = ScannerUiFactory.makeActionPill(activity, activity.getString(R.string.action_share), density).apply {
@@ -297,9 +298,10 @@ class PdfReaderController(
         }
     }
 
-    fun openFile(file: File, onResult: (Boolean) -> Unit) {
+    fun openFile(file: File, titleHint: String? = null, onResult: (Boolean) -> Unit) {
         executor.execute {
-            val ok = engine.openFromFile(file, file.name, isOwnedTemp = false)
+            val resolvedTitle = titleHint?.takeIf { it.isNotBlank() } ?: file.name
+            val ok = engine.openFromFile(file, resolvedTitle, isOwnedTemp = false)
             activity.runOnUiThread {
                 if (ok) {
                     onOpened()
@@ -326,23 +328,48 @@ class PdfReaderController(
 
     fun saveEditedToUri(uri: Uri) {
         executor.execute {
-            val ok = activity.contentResolver.openOutputStream(uri)?.use { out ->
-                engine.exportEditedPdf(out)
-            } == true
+            val savedName = resolveUriDisplayName(uri) ?: resolveCleanPdfName(engine.displayTitle)
+            val cleanName = resolveCleanPdfName(savedName)
+            val sharedDir = File(activity.cacheDir, "shared").apply { mkdirs() }
+            val cacheFile = File(sharedDir, cleanName)
+
+            val exportedOk = runCatching {
+                FileOutputStream(cacheFile).use { out -> engine.exportEditedPdf(out) }
+            }.getOrDefault(false)
+
+            val savedOk = exportedOk && runCatching {
+                activity.contentResolver.openOutputStream(uri)?.use { out ->
+                    cacheFile.inputStream().use { input -> input.copyTo(out) }
+                } ?: return@runCatching false
+                true
+            }.getOrDefault(false)
+
+            val shareUri = if (savedOk) {
+                runCatching {
+                    FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", cacheFile)
+                }.getOrNull()
+            } else {
+                null
+            }
+
             activity.runOnUiThread {
                 Toast.makeText(
                     activity,
-                    activity.getString(if (ok) R.string.status_pdf_saved_ok else R.string.status_pdf_saved_fail),
+                    activity.getString(if (savedOk) R.string.status_pdf_saved_ok else R.string.status_pdf_saved_fail),
                     Toast.LENGTH_SHORT
                 ).show()
+                if (shareUri != null) {
+                    launchShareChooser(shareUri, cleanName)
+                }
             }
         }
     }
 
     private fun shareEditedPdf() {
         executor.execute {
+            val cleanName = resolveCleanPdfName(engine.displayTitle)
             val dir = File(activity.cacheDir, "shared").apply { mkdirs() }
-            val file = File(dir, "docscan_edited.pdf")
+            val file = File(dir, cleanName)
             val ok = runCatching {
                 FileOutputStream(file).use { out -> engine.exportEditedPdf(out) }
             }.getOrDefault(false)
@@ -354,14 +381,38 @@ class PdfReaderController(
             }
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
             activity.runOnUiThread {
-                val share = Intent(Intent.ACTION_SEND).apply {
-                    type = "application/pdf"
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                activity.startActivity(Intent.createChooser(share, activity.getString(R.string.action_share)))
+                launchShareChooser(uri, cleanName)
             }
         }
+    }
+
+    private fun launchShareChooser(uri: Uri, fileName: String) {
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, fileName)
+            putExtra(Intent.EXTRA_SUBJECT, fileName.substringBeforeLast('.'))
+            clipData = ClipData.newRawUri(fileName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        activity.startActivity(Intent.createChooser(share, activity.getString(R.string.action_share)))
+    }
+
+    private fun resolveCleanPdfName(rawName: String): String {
+        val stripped = rawName
+            .substringAfterLast('/')
+            .trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .ifBlank { "Pdf_DNScanner.pdf" }
+        return if (stripped.endsWith(".pdf", ignoreCase = true)) stripped else "$stripped.pdf"
+    }
+
+    private fun resolveUriDisplayName(uri: Uri): String? {
+        return runCatching {
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     private fun toggleHighlightMode(density: Float) {

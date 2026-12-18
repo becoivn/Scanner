@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "DocScan"
+rootProject.name = "DNScanner"
 
 include(":app")

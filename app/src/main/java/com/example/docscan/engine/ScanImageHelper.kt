@@ -194,18 +194,18 @@ object ScanImageHelper {
     }
 
     /**
-     * Saves the scanned bitmap to Pictures/DocScan via MediaStore on Android 10+ (zero permissions),
+     * Saves the scanned bitmap to Pictures/DNScanner via MediaStore on Android 10+ (zero permissions),
      * or app-private scans folder on Android 7..9.
      */
     fun saveScan(context: Context, bmp: Bitmap): Boolean {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val filename = "DocScan_$stamp.jpg"
+        val filename = "DNScanner_$stamp.jpg"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DocScan")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/DNScanner")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -238,7 +238,7 @@ object ScanImageHelper {
 
     fun prepareShareUri(context: Context, bmp: Bitmap): Uri? {
         val dir = File(context.cacheDir, "shared").apply { mkdirs() }
-        val file = File(dir, "docscan_share.jpg")
+        val file = File(dir, "dnscanner_share.jpg")
         return try {
             FileOutputStream(file).use { out ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
@@ -264,10 +264,15 @@ object ScanImageHelper {
         return FastPdfWriter.writeBitmaps(bitmaps, out, a4Page = a4Page, jpegQuality = 82)
     }
 
-    fun saveScanPdfToCache(context: Context, bitmaps: List<Bitmap>, a4Page: Boolean = true): File? {
+    fun saveScanPdfToCache(
+        context: Context,
+        bitmaps: List<Bitmap>,
+        a4Page: Boolean = true,
+        fileName: String? = null
+    ): File? {
         val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val file = File(dir, "DocScan_$stamp.pdf")
+        val resolvedName = fileName?.takeIf { it.isNotBlank() } ?: PdfNameFormatter.nextFileName(context)
+        val file = File(dir, resolvedName)
         return try {
             val ok = FileOutputStream(file).use { out -> exportBitmapsToPdf(bitmaps, out, a4Page) }
             if (ok) file else null
@@ -276,10 +281,15 @@ object ScanImageHelper {
         }
     }
 
-    fun saveImageFilesPdfToCache(context: Context, imageFiles: List<File>, a4Page: Boolean = true): File? {
+    fun saveImageFilesPdfToCache(
+        context: Context,
+        imageFiles: List<File>,
+        a4Page: Boolean = true,
+        fileName: String? = null
+    ): File? {
         val dir = File(context.cacheDir, "pdfs").apply { mkdirs() }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val file = File(dir, "DocScan_$stamp.pdf")
+        val resolvedName = fileName?.takeIf { it.isNotBlank() } ?: PdfNameFormatter.nextFileName(context)
+        val file = File(dir, resolvedName)
         return try {
             val ok = FileOutputStream(file).use { out -> exportImageFilesToPdf(imageFiles, out, a4Page) }
             if (ok) file else null
