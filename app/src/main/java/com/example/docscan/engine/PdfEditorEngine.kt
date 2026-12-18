@@ -9,7 +9,6 @@ import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
-import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
@@ -256,28 +255,36 @@ class PdfEditorEngine {
         }
     }
 
-    /** Writes all active pages with applied rotations and highlights into a new standard PDF stream. */
+    /**
+     * Writes all active pages with applied rotations and highlights into a compact JPEG-compressed
+     * PDF 1.4 stream using [FastPdfWriter] (keeps file sizes small and export fast).
+     */
     @Synchronized
     fun exportEditedPdf(out: OutputStream): Boolean {
         val r = renderer ?: return false
         if (activePages.isEmpty()) return false
-        val doc = PdfDocument()
         val hlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
         }
-        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val scratch = java.io.ByteArrayOutputStream(256 * 1024)
+        val writer = FastPdfWriter.PdfStreamBuilder(java.io.BufferedOutputStream(out, 64 * 1024))
+        val pageIds = ArrayList<Int>(activePages.size)
 
         return try {
-            activePages.forEachIndexed { outIdx, state ->
+            val catalogId = writer.allocObj()
+            val pagesId = writer.allocObj()
+
+            activePages.forEach { state ->
                 r.openPage(state.sourcePageIndex).use { page ->
-                    val srcW = max(120, page.width * 2)
-                    val srcH = max(120, page.height * 2)
+                    val maxDim = 2000f
+                    val baseScale = min(2.4f, maxDim / max(1, max(page.width, page.height)))
+                    val srcW = max(120, (page.width * baseScale).roundToInt())
+                    val srcH = max(120, (page.height * baseScale).roundToInt())
                     val baseBmp = Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888)
                     baseBmp.eraseColor(Color.WHITE)
                     page.render(baseBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
 
-                    // Burn highlights in unrotated source space first
                     if (state.highlights.isNotEmpty()) {
                         val c = Canvas(baseBmp)
                         for (hl in state.highlights) {
@@ -293,34 +300,54 @@ class PdfEditorEngine {
                     }
 
                     val rot = ((state.rotationDegrees % 360) + 360) % 360
-                    val swap = rot == 90 || rot == 270
-                    val outW = if (swap) srcH else srcW
-                    val outH = if (swap) srcW else srcH
-
-                    val pageInfo = PdfDocument.PageInfo.Builder(outW, outH, outIdx + 1).create()
-                    val outPage = doc.startPage(pageInfo)
-                    val outCanvas = outPage.canvas
-                    outCanvas.drawColor(Color.WHITE)
-                    if (rot == 0) {
-                        outCanvas.drawBitmap(baseBmp, 0f, 0f, bmpPaint)
+                    val finalBmp = if (rot == 0) {
+                        baseBmp
                     } else {
-                        val m = Matrix().apply {
-                            postTranslate(-srcW * 0.5f, -srcH * 0.5f)
-                            postRotate(rot.toFloat())
-                            postTranslate(outW * 0.5f, outH * 0.5f)
+                        val m = Matrix().apply { postRotate(rot.toFloat()) }
+                        Bitmap.createBitmap(baseBmp, 0, 0, srcW, srcH, m, true).also {
+                            if (it !== baseBmp) baseBmp.recycle()
                         }
-                        outCanvas.drawBitmap(baseBmp, m, bmpPaint)
                     }
-                    doc.finishPage(outPage)
-                    baseBmp.recycle()
+
+                    try {
+                        scratch.reset()
+                        if (finalBmp.compress(Bitmap.CompressFormat.JPEG, 82, scratch)) {
+                            val jpeg = scratch.toByteArray()
+                            val info = FastPdfWriter.parseJpegHeader(jpeg)
+                            if (info != null) {
+                                val pagePtW = if (rot == 90 || rot == 270) page.height.toFloat() else page.width.toFloat()
+                                val pagePtH = if (rot == 90 || rot == 270) page.width.toFloat() else page.height.toFloat()
+                                val colorSpace = if (info.components == 1) "/DeviceGray" else "/DeviceRGB"
+                                val imgObjId = writer.allocObj()
+                                val imgHeader = "<< /Type /XObject /Subtype /Image /Width ${info.width} /Height ${info.height} " +
+                                    "/ColorSpace $colorSpace /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.size} >>\nstream\n"
+                                writer.writeObjectWithStream(imgObjId, imgHeader, jpeg)
+
+                                val content = "q\n%.3f 0 0 %.3f 0 0 cm\n/Im0 Do\nQ\n"
+                                    .format(java.util.Locale.US, pagePtW, pagePtH)
+                                    .toByteArray(java.nio.charset.StandardCharsets.US_ASCII)
+                                val contentObjId = writer.allocObj()
+                                writer.writeObjectWithStream(contentObjId, "<< /Length ${content.size} >>\nstream\n", content)
+
+                                val pageObjId = writer.allocObj()
+                                writer.writeObject(
+                                    pageObjId,
+                                    "<< /Type /Page /Parent $pagesId 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 $imgObjId 0 R >> >> /Contents $contentObjId 0 R >>\n"
+                                        .format(java.util.Locale.US, pagePtW, pagePtH)
+                                )
+                                pageIds.add(pageObjId)
+                            }
+                        }
+                    } finally {
+                        if (!finalBmp.isRecycled) finalBmp.recycle()
+                    }
                 }
             }
-            doc.writeTo(out)
+            if (pageIds.isEmpty()) return false
+            writer.finish(catalogId, pagesId, pageIds)
             true
         } catch (_: Throwable) {
             false
-        } finally {
-            doc.close()
         }
     }
 

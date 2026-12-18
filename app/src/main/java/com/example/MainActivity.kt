@@ -62,6 +62,7 @@ import com.example.docscan.model.CoordinateMapper
 import com.example.docscan.model.CropBounds
 import com.example.docscan.model.DocumentQuad
 import com.example.docscan.model.FrameMappingSpec
+import com.example.docscan.model.PointF2
 import com.example.docscan.model.PreviewScaleMode
 import com.example.docscan.ui.BatchStudioScreen
 import com.example.docscan.ui.CropAdjustView
@@ -785,7 +786,7 @@ class MainActivity : ComponentActivity() {
         capture.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 try {
-                    val bmp = ScanImageHelper.imageProxyToBitmap(image, maxDim = 1440)
+                    val bmp = ScanImageHelper.imageProxyToBitmap(image, maxDim = 2400)
                     image.close()
                     if (bmp == null) {
                         onCaptureFailedUi()
@@ -812,7 +813,19 @@ class MainActivity : ComponentActivity() {
                         val stillQuad = if (isPinnedSnap) {
                             null
                         } else {
-                            val yuv = ScanImageHelper.bitmapToYuv420(bmp)
+                            // Fast 480px scaled YUV avoids converting millions of pixels for edge detection
+                            val yuv = ScanImageHelper.bitmapToYuv420Scaled(bmp, maxDim = 480)
+                            val invS = 1f / yuv.scaleToSource
+                            val prevScaled = mappedLiveQuad?.let { q ->
+                                DocumentQuad(
+                                    tl = PointF2(q.tl.x * invS, q.tl.y * invS),
+                                    tr = PointF2(q.tr.x * invS, q.tr.y * invS),
+                                    br = PointF2(q.br.x * invS, q.br.y * invS),
+                                    bl = PointF2(q.bl.x * invS, q.bl.y * invS),
+                                    confidence = q.confidence,
+                                    sideScores = q.sideScores
+                                )
+                            }
                             stillDetector.detect(
                                 y = yuv.y,
                                 width = yuv.width,
@@ -822,8 +835,18 @@ class MainActivity : ComponentActivity() {
                                 v = yuv.v,
                                 uvRowStride = yuv.uvRowStride,
                                 uvPixelStride = 1,
-                                previousQuad = mappedLiveQuad
-                            )?.quad
+                                previousQuad = prevScaled
+                            )?.quad?.let { q ->
+                                val s = yuv.scaleToSource
+                                if (s == 1f) q else DocumentQuad(
+                                    tl = PointF2(q.tl.x * s, q.tl.y * s),
+                                    tr = PointF2(q.tr.x * s, q.tr.y * s),
+                                    br = PointF2(q.br.x * s, q.br.y * s),
+                                    bl = PointF2(q.bl.x * s, q.bl.y * s),
+                                    confidence = q.confidence,
+                                    sideScores = q.sideScores
+                                )
+                            }
                         }
 
                         val detected = CoordinateMapper.chooseCaptureQuad(
@@ -1112,7 +1135,7 @@ class MainActivity : ComponentActivity() {
                 }
                 return@execute
             }
-            val savedItem = RecentPdfRepository.saveScannedPdf(this, cacheFile, isA4 = useA4, dpiLabel = "200 DPI")
+            val savedItem = RecentPdfRepository.saveScannedPdf(this, cacheFile, isA4 = useA4, dpiLabel = "A4 · Nét")
             val updatedList = RecentPdfRepository.loadAll(this)
             val targetFile = savedItem?.let { File(it.filePath) } ?: cacheFile
             BatchSessionRepository.clearSession(this)
@@ -1158,7 +1181,7 @@ class MainActivity : ComponentActivity() {
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .build()
         val capture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setResolutionSelector(captureSelector)
             .build()
         imageCapture = capture

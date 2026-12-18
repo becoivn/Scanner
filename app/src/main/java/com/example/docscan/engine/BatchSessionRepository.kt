@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import com.example.docscan.model.BatchPage
 import com.example.docscan.model.DocumentQuad
+import com.example.docscan.model.PointF2
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -43,10 +44,10 @@ object BatchSessionRepository {
         autoFlatten: Boolean,
         forceA4: Boolean
     ): BatchPage? {
-        val rawBmp = ScanImageHelper.decodeUriScaled(context, uri, maxDim = 1440) ?: return null
+        val rawBmp = ScanImageHelper.decodeUriScaled(context, uri, maxDim = 2400) ?: return null
         return try {
-            val yuv = ScanImageHelper.bitmapToYuv420(rawBmp)
-            val detected = detector.detect(
+            val yuv = ScanImageHelper.bitmapToYuv420Scaled(rawBmp, maxDim = 480)
+            val detectedSmall = detector.detect(
                 y = yuv.y,
                 width = yuv.width,
                 height = yuv.height,
@@ -56,6 +57,17 @@ object BatchSessionRepository {
                 uvRowStride = yuv.uvRowStride,
                 uvPixelStride = 1
             )?.quad
+            val detected = detectedSmall?.let { q ->
+                val s = yuv.scaleToSource
+                if (s == 1f) q else DocumentQuad(
+                    tl = PointF2(q.tl.x * s, q.tl.y * s),
+                    tr = PointF2(q.tr.x * s, q.tr.y * s),
+                    br = PointF2(q.br.x * s, q.br.y * s),
+                    bl = PointF2(q.bl.x * s, q.bl.y * s),
+                    confidence = q.confidence,
+                    sideScores = q.sideScores
+                )
+            }
             createPageFromBitmap(
                 context = context,
                 rawBmp = rawBmp,
@@ -85,7 +97,7 @@ object BatchSessionRepository {
         val id = UUID.randomUUID().toString()
         val rawFile = File(dir, "${id}_raw.jpg")
         val procFile = File(dir, "${id}_proc.jpg")
-        val savedRaw = saveJpeg(rawBmp, rawFile, quality = 94)
+        val savedRaw = saveJpeg(rawBmp, rawFile, quality = 88)
         if (!savedRaw) return null
 
         val page = BatchPage(
@@ -133,20 +145,26 @@ object BatchSessionRepository {
     private fun renderProcessedFromRaw(rawBmp: Bitmap, page: BatchPage) {
         val warped = when {
             page.autoFlatten && page.quad != null ->
-                PerspectiveWarper.warpQuad(rawBmp, page.quad, maxOutputSide = 1600, forceA4 = page.forceA4)
+                PerspectiveWarper.warpQuad(rawBmp, page.quad, maxOutputSide = 2000, forceA4 = page.forceA4)
             page.forceA4 ->
-                PerspectiveWarper.fitFullFrameA4(rawBmp, maxOutputSide = 1600)
+                PerspectiveWarper.fitFullFrameA4(rawBmp, maxOutputSide = 2000)
             else ->
-                rawBmp.copy(Bitmap.Config.ARGB_8888, false)
+                rawBmp
         }
         val rotated = ScanImageHelper.rotateBitmap(warped, page.rotationDegrees)
-        if (rotated !== warped) warped.recycle()
+        if (rotated !== warped && warped !== rawBmp) warped.recycle()
 
         val filtered = PerspectiveWarper.applyFilter(rotated, page.filterMode)
-        if (filtered !== rotated) rotated.recycle()
+        if (filtered !== rotated && rotated !== rawBmp) rotated.recycle()
 
-        saveJpeg(filtered, File(page.processedImagePath), quality = 92)
-        if (!filtered.isRecycled) filtered.recycle()
+        // Smart JPEG quality per filter: razor-sharp text with compact 150-380 KB/page files
+        val jpegQuality = when (page.filterMode) {
+            ScanFilterMode.ORIGINAL, ScanFilterMode.AUTO_CLEAN -> 82
+            ScanFilterMode.ENHANCED, ScanFilterMode.SHARP_DOC, ScanFilterMode.GRAYSCALE -> 80
+            ScanFilterMode.BLACK_WHITE -> 76
+        }
+        saveJpeg(filtered, File(page.processedImagePath), quality = jpegQuality)
+        if (filtered !== rawBmp && !filtered.isRecycled) filtered.recycle()
     }
 
     private fun saveJpeg(bmp: Bitmap, target: File, quality: Int): Boolean {
