@@ -119,11 +119,14 @@ fun BatchStudioScreen(
     onDeletePages: (Set<String>) -> Unit,
     onUndoDelete: () -> Unit,
     onSaveSingleImage: (Int) -> Unit,
-    onExportPdf: () -> Unit
+    defaultPdfNameProvider: () -> String,
+    onExportPdf: (finalFileName: String) -> Unit
 ) {
     val safeIdx = selectedIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
     val activePage = pages.getOrNull(safeIdx)
     var confirmExit by remember { mutableStateOf(false) }
+    var showNameDialog by remember { mutableStateOf(false) }
+    var activeDefaultName by remember { mutableStateOf("") }
     var showManager by remember { mutableStateOf(false) }
     var managerInitialMode by remember { mutableStateOf(BatchManagerMode.DELETE_SELECT) }
 
@@ -224,7 +227,10 @@ fun BatchStudioScreen(
                         Spacer(modifier = Modifier.width(2.dp))
 
                         Button(
-                            onClick = onExportPdf,
+                            onClick = {
+                                activeDefaultName = defaultPdfNameProvider()
+                                showNameDialog = true
+                            },
                             enabled = pages.isNotEmpty() && !isBusy && importProgress == null,
                             shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
@@ -624,6 +630,17 @@ fun BatchStudioScreen(
                     onMovePage = onMovePage,
                     onDeletePages = onDeletePages,
                     onClose = { showManager = false }
+                )
+            }
+
+            if (showNameDialog) {
+                ExportPdfNameDialog(
+                    defaultFileName = activeDefaultName,
+                    onDismiss = { showNameDialog = false },
+                    onConfirm = { chosenName ->
+                        showNameDialog = false
+                        onExportPdf(chosenName)
+                    }
                 )
             }
 

@@ -74,4 +74,60 @@ object PdfNameFormatter {
             .apply()
         return format(now, nextSeq)
     }
+
+    /** Computes the next filename without consuming/persisting the counter yet (safe for dialog prefill). */
+    fun peekNextFileName(
+        context: Context,
+        existingNames: Collection<String> = emptyList(),
+        now: Date = Date()
+    ): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastDate = prefs.getString(KEY_DATE, null)
+        val lastSeq = prefs.getInt(KEY_SEQ, 0)
+        val nextSeq = computeNextSequence(lastDate, lastSeq, existingNames, now)
+        return format(now, nextSeq)
+    }
+
+    /** Records a sequence number if [finalFileName] matches the default daily pattern. */
+    @Synchronized
+    fun recordUsedFileNameIfDefault(
+        context: Context,
+        finalFileName: String,
+        now: Date = Date()
+    ) {
+        val today = dateKey(now)
+        val seq = extractSequenceForDate(finalFileName, today) ?: return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastDate = prefs.getString(KEY_DATE, null)
+        val lastSeq = if (lastDate == today) prefs.getInt(KEY_SEQ, 0) else 0
+        if (seq > lastSeq || lastDate != today) {
+            prefs.edit()
+                .putString(KEY_DATE, today)
+                .putInt(KEY_SEQ, max(lastSeq, seq))
+                .apply()
+        }
+    }
+
+    /** Strips `.pdf` extension so dialogs can show it separately as a fixed suffix. */
+    fun baseNameWithoutExt(fileName: String): String =
+        fileName.trim().removeSuffix(".pdf").removeSuffix(".PDF")
+
+    /**
+     * Sanitizes a user-typed PDF filename. Returns [defaultFileName] unchanged if input is blank
+     * or becomes empty after stripping invalid filesystem characters.
+     */
+    fun sanitizeCustomFileName(userInput: String, defaultFileName: String): String {
+        val cleaned = userInput
+            .substringAfterLast('/')
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .trim()
+            .trimEnd('.')
+            .removeSuffix(".pdf")
+            .removeSuffix(".PDF")
+            .trim()
+        if (cleaned.isBlank()) {
+            return if (defaultFileName.endsWith(".pdf", ignoreCase = true)) defaultFileName else "$defaultFileName.pdf"
+        }
+        return "$cleaned.pdf"
+    }
 }

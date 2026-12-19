@@ -50,4 +50,25 @@ class PdfNameFormatterTest {
         assertEquals(12, PdfNameFormatter.computeNextSequence("19122026", 7, existing, d))
         assertEquals(12, PdfNameFormatter.computeNextSequence(null, 0, existing, d))
     }
+
+    @Test
+    fun `baseNameWithoutExt removes pdf suffix case-insensitively`() {
+        assertEquals("Pdf_19122026_0422_001", PdfNameFormatter.baseNameWithoutExt("Pdf_19122026_0422_001.pdf"))
+        assertEquals("HopDong_2026", PdfNameFormatter.baseNameWithoutExt("  HopDong_2026.PDF  "))
+        assertEquals("TaiLieu", PdfNameFormatter.baseNameWithoutExt("TaiLieu"))
+    }
+
+    @Test
+    fun `sanitizeCustomFileName preserves valid names and falls back to default when blank`() {
+        val defaultName = "Pdf_19122026_0422_001.pdf"
+        assertEquals(defaultName, PdfNameFormatter.sanitizeCustomFileName("", defaultName))
+        assertEquals(defaultName, PdfNameFormatter.sanitizeCustomFileName("   ", defaultName))
+        assertEquals(defaultName, PdfNameFormatter.sanitizeCustomFileName(".pdf", defaultName))
+        assertEquals("Hợp đồng lao động.pdf", PdfNameFormatter.sanitizeCustomFileName("Hợp đồng lao động", defaultName))
+        assertEquals("BaoCao_Q4.pdf", PdfNameFormatter.sanitizeCustomFileName("BaoCao_Q4.pdf", defaultName))
+        assertEquals("BaoCao_Q4.pdf", PdfNameFormatter.sanitizeCustomFileName("BaoCao_Q4.PDF", defaultName))
+        assertEquals("File_a_b_c.pdf", PdfNameFormatter.sanitizeCustomFileName("dir/File:a*b?c", defaultName))
+        assertEquals("NoDot.pdf", PdfNameFormatter.sanitizeCustomFileName("NoDot...", defaultName))
+    }
 }
+

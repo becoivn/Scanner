@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -97,6 +98,7 @@ fun HomeDashboardScreen(
     recentPdfs: List<RecentPdfItem>,
     onStartCameraScan: () -> Unit,
     onPickBatchPhotos: () -> Unit,
+    onOpenIdCardA4: () -> Unit,
     onOpenPdfPicker: () -> Unit,
     onOpenRecentPdf: (RecentPdfItem) -> Unit,
     onShareRecentPdf: (RecentPdfItem) -> Unit,
@@ -267,6 +269,13 @@ fun HomeDashboardScreen(
                                     onClick = onOpenPdfPicker
                                 )
                             }
+                        }
+
+                        item {
+                            IdCardA4Banner(
+                                onClick = onOpenIdCardA4,
+                                modifier = Modifier.testTag("action_idcard_a4_tile")
+                            )
                         }
                     } else {
                         item {
@@ -818,3 +827,85 @@ private fun SmallTagChip(text: String, highlighted: Boolean = false) {
         )
     }
 }
+
+@Composable
+private fun IdCardA4Banner(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(18.dp),
+        color = StudioPalette.CardWhite,
+        border = BorderStroke(1.dp, StudioPalette.Hairline),
+        shadowElevation = 1.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(StudioPalette.CobaltSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Badge,
+                    contentDescription = stringResource(R.string.idcard_title),
+                    tint = StudioPalette.Cobalt,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.idcard_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StudioPalette.InkPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = StudioPalette.CobaltSoft
+                    ) {
+                        Text(
+                            text = stringResource(R.string.idcard_home_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioPalette.CobaltDeep,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = stringResource(R.string.idcard_home_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = StudioPalette.InkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                contentDescription = null,
+                tint = StudioPalette.Cobalt,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+

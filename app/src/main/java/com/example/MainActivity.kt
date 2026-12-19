@@ -54,6 +54,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.example.docscan.engine.BatchSessionRepository
 import com.example.docscan.engine.DocumentDetector
+import com.example.docscan.engine.IdCardA4Config
+import com.example.docscan.engine.IdCardComposer
+import com.example.docscan.engine.IdCardFaceData
+import com.example.docscan.engine.IdCardSessionRepository
 import com.example.docscan.engine.LiveQuadStabilizer
 import com.example.docscan.engine.MotionEstimator
 import com.example.docscan.engine.PdfNameFormatter
@@ -72,6 +76,7 @@ import com.example.docscan.model.PreviewScaleMode
 import com.example.docscan.ui.BatchStudioScreen
 import com.example.docscan.ui.CropAdjustView
 import com.example.docscan.ui.HomeDashboardScreen
+import com.example.docscan.ui.IdCardA4Screen
 import com.example.docscan.ui.PdfReaderController
 import com.example.docscan.ui.QuadOverlayView
 import com.example.docscan.ui.ScannerUiFactory
@@ -84,7 +89,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
-    private enum class UiMode { HOME, CAMERA, CROP_ADJUST, BATCH_STUDIO, PDF_READER }
+    private enum class UiMode { HOME, CAMERA, CROP_ADJUST, BATCH_STUDIO, ID_CARD_STUDIO, PDF_READER }
+    private enum class CameraPurpose { DOCUMENT, ID_CARD_FRONT, ID_CARD_BACK }
 
     private data class PinnedFrame(
         val quad: DocumentQuad,
@@ -118,6 +124,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var framePinMode = false
     @Volatile private var autoA4Enabled = true
     @Volatile private var uiMode = UiMode.HOME
+    @Volatile private var cameraPurpose = CameraPurpose.DOCUMENT
     @Volatile private var diagEnabled = false
     @Volatile private var autoCaptureEnabled = true
     @Volatile private var torchEnabled = false
@@ -146,6 +153,14 @@ class MainActivity : ComponentActivity() {
     private var editingRawBitmap: Bitmap? = null
     private var currentDefaultFilter = ScanFilterMode.ENHANCED
 
+    // Dedicated IDcard - A4 state (isolated from standard A4 document scanning)
+    private val idCardFrontState = mutableStateOf<IdCardFaceData?>(null)
+    private val idCardBackState = mutableStateOf<IdCardFaceData?>(null)
+    private val idCardConfigState = mutableStateOf(IdCardA4Config())
+    private val idCardBusyState = mutableStateOf(false)
+    private var idCardPickTargetSlot = 2 // 0=front, 1=back, 2=auto fill both
+    private var editingIdCardFront: Boolean? = null
+
     private val recentPdfsState = mutableStateOf<List<RecentPdfItem>>(emptyList())
     private var pendingDownloadSourceFile: File? = null
     private var pendingDownloadDisplayName: String? = null
@@ -171,6 +186,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cropContainer: FrameLayout
     private lateinit var cropAdjustView: CropAdjustView
     private lateinit var batchComposeView: ComposeView
+    private lateinit var idCardComposeView: ComposeView
     private lateinit var pdfReader: PdfReaderController
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -187,6 +203,12 @@ class MainActivity : ComponentActivity() {
             importBatchPhotos(uris, appendToExisting = appendOnNextPhotoPick)
         }
         appendOnNextPhotoPick = false
+    }
+
+    private val pickIdCardPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        if (uris.isNotEmpty()) {
+            importIdCardPhotos(uris, idCardPickTargetSlot)
+        }
     }
 
     private val openPdfLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -265,6 +287,7 @@ class MainActivity : ComponentActivity() {
         buildCameraUi(root, density)
         buildCropUi(root, density)
         buildBatchStudioUi(root)
+        buildIdCardStudioUi(root)
         pdfReader = PdfReaderController(
             activity = this,
             executor = executor,
@@ -292,12 +315,15 @@ class MainActivity : ComponentActivity() {
                             switchToHome(clearBatch = false)
                         }
                     }
+                    UiMode.ID_CARD_STUDIO -> {
+                        switchToHome(clearBatch = false)
+                    }
                     UiMode.CROP_ADJUST -> cancelCropAdjust()
                     UiMode.CAMERA -> {
-                        if (batchPagesState.value.isNotEmpty()) {
-                            switchMode(UiMode.BATCH_STUDIO)
-                        } else {
-                            switchToHome(clearBatch = true)
+                        when {
+                            cameraPurpose != CameraPurpose.DOCUMENT -> switchMode(UiMode.ID_CARD_STUDIO)
+                            batchPagesState.value.isNotEmpty() -> switchMode(UiMode.BATCH_STUDIO)
+                            else -> switchToHome(clearBatch = true)
                         }
                     }
                     UiMode.HOME -> {
@@ -326,6 +352,9 @@ class MainActivity : ComponentActivity() {
                     onPickBatchPhotos = {
                         appendOnNextPhotoPick = false
                         pickBatchPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onOpenIdCardA4 = {
+                        switchMode(UiMode.ID_CARD_STUDIO)
                     },
                     onOpenPdfPicker = {
                         openPdfLauncher.launch(arrayOf("application/pdf"))
@@ -414,11 +443,48 @@ class MainActivity : ComponentActivity() {
                     onDeletePages = { ids -> deleteBatchPagesByIds(ids) },
                     onUndoDelete = { undoBatchDelete() },
                     onSaveSingleImage = { idx -> saveBatchPageImage(idx) },
-                    onExportPdf = { exportBatchToPdfReader() }
+                    defaultPdfNameProvider = { peekNextDefaultPdfName() },
+                    onExportPdf = { finalName -> exportBatchToPdfReader(finalName) }
                 )
             }
         }
         root.addView(batchComposeView, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun buildIdCardStudioUi(root: FrameLayout) {
+        idCardComposeView = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                IdCardA4Screen(
+                    frontFace = idCardFrontState.value,
+                    backFace = idCardBackState.value,
+                    config = idCardConfigState.value,
+                    isBusy = idCardBusyState.value,
+                    defaultPdfNameProvider = { peekNextDefaultPdfName() },
+                    onBack = { switchToHome(clearBatch = false) },
+                    onDiscardAndExit = {
+                        clearIdCardSession()
+                        switchToHome(clearBatch = false)
+                    },
+                    onCaptureFront = { openCameraMode(CameraPurpose.ID_CARD_FRONT) },
+                    onCaptureBack = { openCameraMode(CameraPurpose.ID_CARD_BACK) },
+                    onPickPhotos = { targetSlot ->
+                        idCardPickTargetSlot = targetSlot
+                        pickIdCardPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onEditCorners = { isFront -> openCropForIdCard(isFront) },
+                    onRotateFace = { isFront -> rotateIdCardFace(isFront) },
+                    onDeleteFace = { isFront -> deleteIdCardFace(isFront) },
+                    onSwapFaces = { swapIdCardFaces() },
+                    onConfigChange = { nextConfig, rerenderFaces ->
+                        idCardConfigState.value = nextConfig
+                        if (rerenderFaces) rerenderIdCardFaces(nextConfig)
+                    },
+                    onExportPdf = { finalName -> exportIdCardA4ToPdf(finalName) }
+                )
+            }
+        }
+        root.addView(idCardComposeView, FrameLayout.LayoutParams(-1, -1))
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -488,10 +554,10 @@ class MainActivity : ComponentActivity() {
 
         homeBackBtn = ScannerUiFactory.makeActionPill(this, "‹ ${getString(R.string.home_back_home)}", density).apply {
             setOnClickListener {
-                if (batchPagesState.value.isNotEmpty()) {
-                    switchMode(UiMode.BATCH_STUDIO)
-                } else {
-                    switchToHome(clearBatch = true)
+                when {
+                    cameraPurpose != CameraPurpose.DOCUMENT -> switchMode(UiMode.ID_CARD_STUDIO)
+                    batchPagesState.value.isNotEmpty() -> switchMode(UiMode.BATCH_STUDIO)
+                    else -> switchToHome(clearBatch = true)
                 }
             }
         }
@@ -671,6 +737,7 @@ class MainActivity : ComponentActivity() {
         cameraContainer.visibility = if (mode == UiMode.CAMERA) View.VISIBLE else View.GONE
         cropContainer.visibility = if (mode == UiMode.CROP_ADJUST) View.VISIBLE else View.GONE
         batchComposeView.visibility = if (mode == UiMode.BATCH_STUDIO) View.VISIBLE else View.GONE
+        idCardComposeView.visibility = if (mode == UiMode.ID_CARD_STUDIO) View.VISIBLE else View.GONE
         pdfReader.rootView.visibility = if (mode == UiMode.PDF_READER) View.VISIBLE else View.GONE
     }
 
@@ -681,13 +748,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun openCameraMode() {
+    private fun openCameraMode(purpose: CameraPurpose = CameraPurpose.DOCUMENT) {
+        cameraPurpose = purpose
         resetScannerTransientState()
         updateQueueBadge()
+        val isIdMode = purpose != CameraPurpose.DOCUMENT
+        a4Toggle.visibility = if (isIdMode) View.GONE else View.VISIBLE
+        savedBadgeBtn.visibility = if (isIdMode) View.INVISIBLE else View.VISIBLE
+        pickPhotoBtn.setOnClickListener {
+            if (cameraPurpose != CameraPurpose.DOCUMENT) {
+                idCardPickTargetSlot = if (cameraPurpose == CameraPurpose.ID_CARD_FRONT) 0 else 1
+                pickIdCardPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            } else {
+                appendOnNextPhotoPick = batchPagesState.value.isNotEmpty()
+                pickBatchPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
+        }
         switchMode(UiMode.CAMERA)
-        statusPill.text = getString(
-            if (framePinMode) R.string.status_pin_waiting else R.string.status_searching
-        )
+        statusPill.text = when {
+            purpose == CameraPurpose.ID_CARD_FRONT -> getString(R.string.idcard_camera_front_hint)
+            purpose == CameraPurpose.ID_CARD_BACK -> getString(R.string.idcard_camera_back_hint)
+            framePinMode -> getString(R.string.status_pin_waiting)
+            else -> getString(R.string.status_searching)
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -885,28 +968,68 @@ class MainActivity : ComponentActivity() {
                             isPinned = isPinnedSnap
                         )
 
-                        val createdPage = BatchSessionRepository.createPageFromBitmap(
-                            context = this@MainActivity,
-                            rawBmp = bmp,
-                            detectedQuad = detected,
-                            defaultFilter = currentDefaultFilter,
-                            autoFlatten = true,
-                            forceA4 = autoA4Enabled
-                        )
-
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed || createdPage == null) {
-                                onCaptureFailedUi()
-                                return@runOnUiThread
+                        val activePurpose = cameraPurpose
+                        if (activePurpose != CameraPurpose.DOCUMENT) {
+                            val face = IdCardSessionRepository.createFaceFromBitmap(
+                                context = this@MainActivity,
+                                rawBmp = bmp,
+                                detectedQuad = detected,
+                                config = idCardConfigState.value
+                            )
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || face == null) {
+                                    onCaptureFailedUi()
+                                    return@runOnUiThread
+                                }
+                                isCapturing = false
+                                shutterBtn.autoProgress = 0f
+                                if (activePurpose == CameraPurpose.ID_CARD_FRONT) {
+                                    val old = idCardFrontState.value
+                                    idCardFrontState.value = face
+                                    executor.execute { IdCardSessionRepository.deleteFace(old) }
+                                    val msgRes = if (idCardBackState.value == null) {
+                                        R.string.idcard_toast_front_saved
+                                    } else {
+                                        R.string.idcard_both_ready_hint
+                                    }
+                                    Toast.makeText(this@MainActivity, getString(msgRes), Toast.LENGTH_SHORT).show()
+                                    switchMode(UiMode.ID_CARD_STUDIO)
+                                } else {
+                                    val old = idCardBackState.value
+                                    idCardBackState.value = face
+                                    executor.execute { IdCardSessionRepository.deleteFace(old) }
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        getString(R.string.idcard_toast_back_saved),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    switchMode(UiMode.ID_CARD_STUDIO)
+                                }
                             }
-                            val updated = batchPagesState.value + createdPage
-                            batchPagesState.value = updated
-                            batchSelectedIndexState.intValue = updated.lastIndex
-                            editingFromBatchStudio = true
-                            updateQueueBadge()
-                            isCapturing = false
-                            shutterBtn.autoProgress = 0f
-                            switchMode(UiMode.BATCH_STUDIO)
+                        } else {
+                            val createdPage = BatchSessionRepository.createPageFromBitmap(
+                                context = this@MainActivity,
+                                rawBmp = bmp,
+                                detectedQuad = detected,
+                                defaultFilter = currentDefaultFilter,
+                                autoFlatten = true,
+                                forceA4 = autoA4Enabled
+                            )
+
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || createdPage == null) {
+                                    onCaptureFailedUi()
+                                    return@runOnUiThread
+                                }
+                                val updated = batchPagesState.value + createdPage
+                                batchPagesState.value = updated
+                                batchSelectedIndexState.intValue = updated.lastIndex
+                                editingFromBatchStudio = true
+                                updateQueueBadge()
+                                isCapturing = false
+                                shutterBtn.autoProgress = 0f
+                                switchMode(UiMode.BATCH_STUDIO)
+                            }
                         }
                     } finally {
                         if (!bmp.isRecycled) bmp.recycle()
@@ -990,6 +1113,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openCropForBatchPage(index: Int, fromBatchStudio: Boolean) {
         val page = batchPagesState.value.getOrNull(index) ?: return
+        editingIdCardFront = null
         batchBusyState.value = true
         executor.execute {
             val raw = BatchSessionRepository.loadRawBitmap(page)
@@ -1006,13 +1130,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openCropForIdCard(isFront: Boolean) {
+        val face = if (isFront) idCardFrontState.value else idCardBackState.value
+        face ?: return
+        idCardBusyState.value = true
+        executor.execute {
+            val raw = IdCardSessionRepository.loadRawBitmap(face)
+            runOnUiThread {
+                idCardBusyState.value = false
+                if (raw == null || isFinishing || isDestroyed) return@runOnUiThread
+                editingIdCardFront = isFront
+                editingRawBitmap?.recycle()
+                editingRawBitmap = raw
+                cropAdjustView.setImageAndQuad(raw, face.quad)
+                switchMode(UiMode.CROP_ADJUST)
+            }
+        }
+    }
+
     private fun confirmCropAdjust() {
-        val idx = editingCropPageIndex
         val quad = cropAdjustView.currentQuad()
         cropAdjustView.clear()
         editingRawBitmap?.recycle()
         editingRawBitmap = null
 
+        val idCardSlot = editingIdCardFront
+        if (idCardSlot != null) {
+            editingIdCardFront = null
+            val existing = if (idCardSlot) idCardFrontState.value else idCardBackState.value
+            if (existing == null) {
+                switchMode(UiMode.ID_CARD_STUDIO)
+                return
+            }
+            idCardBusyState.value = true
+            switchMode(UiMode.ID_CARD_STUDIO)
+            val cfg = idCardConfigState.value
+            executor.execute {
+                val updated = IdCardSessionRepository.rerenderFace(existing.copy(quad = quad), cfg)
+                runOnUiThread {
+                    idCardBusyState.value = false
+                    if (idCardSlot) idCardFrontState.value = updated else idCardBackState.value = updated
+                }
+            }
+            return
+        }
+
+        val idx = editingCropPageIndex
         val list = batchPagesState.value
         if (idx !in list.indices) {
             switchMode(UiMode.BATCH_STUDIO)
@@ -1039,6 +1202,11 @@ class MainActivity : ComponentActivity() {
         cropAdjustView.clear()
         editingRawBitmap?.recycle()
         editingRawBitmap = null
+        if (editingIdCardFront != null) {
+            editingIdCardFront = null
+            switchMode(UiMode.ID_CARD_STUDIO)
+            return
+        }
         val idx = editingCropPageIndex
         if (!editingFromBatchStudio && idx in batchPagesState.value.indices) {
             // Cancelled fresh camera shot: remove that unconfirmed page and go back to camera
@@ -1212,7 +1380,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun exportBatchToPdfReader() {
+    private fun peekNextDefaultPdfName(): String {
+        val existingNames = RecentPdfRepository.loadAll(this).map { it.displayName }
+        return PdfNameFormatter.peekNextFileName(this, existingNames)
+    }
+
+    private fun exportBatchToPdfReader(requestedFileName: String) {
         commitPendingUndoDeletes()
         val pages = batchPagesState.value
         if (pages.isEmpty()) return
@@ -1223,7 +1396,9 @@ class MainActivity : ComponentActivity() {
 
         executor.execute {
             val existingNames = RecentPdfRepository.loadAll(this).map { it.displayName }
-            val pdfFileName = PdfNameFormatter.nextFileName(this, existingNames)
+            val fallbackName = PdfNameFormatter.peekNextFileName(this, existingNames)
+            val pdfFileName = PdfNameFormatter.sanitizeCustomFileName(requestedFileName, fallbackName)
+            PdfNameFormatter.recordUsedFileNameIfDefault(this, pdfFileName)
             val cacheFile = ScanImageHelper.saveImageFilesPdfToCache(
                 context = this,
                 imageFiles = files,
@@ -1254,6 +1429,174 @@ class MainActivity : ComponentActivity() {
                 batchPagesState.value = emptyList()
                 batchSelectedIndexState.intValue = 0
                 updateQueueBadge()
+                pdfReader.openFile(targetFile, titleHint = pdfFileName) { ok ->
+                    if (ok) {
+                        switchMode(UiMode.PDF_READER)
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Dedicated IDcard - A4 actions ---
+
+    private fun clearIdCardSession() {
+        idCardFrontState.value = null
+        idCardBackState.value = null
+        idCardBusyState.value = false
+        executor.execute { IdCardSessionRepository.clear(this) }
+    }
+
+    private fun importIdCardPhotos(uris: List<Uri>, targetSlot: Int) {
+        if (uris.isEmpty()) return
+        idCardBusyState.value = true
+        val cfg = idCardConfigState.value
+        switchMode(UiMode.ID_CARD_STUDIO)
+        executor.execute {
+            val first = IdCardSessionRepository.createFaceFromUri(this, uris[0], stillDetector, cfg)
+            val second = if (uris.size >= 2) {
+                IdCardSessionRepository.createFaceFromUri(this, uris[1], stillDetector, cfg)
+            } else {
+                null
+            }
+            runOnUiThread {
+                idCardBusyState.value = false
+                when (targetSlot) {
+                    0 -> if (first != null) {
+                        val old = idCardFrontState.value
+                        idCardFrontState.value = first
+                        executor.execute { IdCardSessionRepository.deleteFace(old) }
+                    }
+                    1 -> if (first != null) {
+                        val old = idCardBackState.value
+                        idCardBackState.value = first
+                        executor.execute { IdCardSessionRepository.deleteFace(old) }
+                    }
+                    else -> {
+                        if (first != null) {
+                            val old = idCardFrontState.value
+                            idCardFrontState.value = first
+                            executor.execute { IdCardSessionRepository.deleteFace(old) }
+                        }
+                        if (second != null) {
+                            val old = idCardBackState.value
+                            idCardBackState.value = second
+                            executor.execute { IdCardSessionRepository.deleteFace(old) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun rotateIdCardFace(isFront: Boolean) {
+        val existing = if (isFront) idCardFrontState.value else idCardBackState.value
+        existing ?: return
+        idCardBusyState.value = true
+        val cfg = idCardConfigState.value
+        executor.execute {
+            val updated = IdCardSessionRepository.rerenderFace(
+                existing.copy(rotationDegrees = (existing.rotationDegrees + 90) % 360),
+                cfg
+            )
+            runOnUiThread {
+                idCardBusyState.value = false
+                if (isFront) idCardFrontState.value = updated else idCardBackState.value = updated
+            }
+        }
+    }
+
+    private fun deleteIdCardFace(isFront: Boolean) {
+        val old = if (isFront) idCardFrontState.value else idCardBackState.value
+        if (isFront) idCardFrontState.value = null else idCardBackState.value = null
+        executor.execute { IdCardSessionRepository.deleteFace(old) }
+    }
+
+    private fun swapIdCardFaces() {
+        val f = idCardFrontState.value
+        val b = idCardBackState.value
+        idCardFrontState.value = b
+        idCardBackState.value = f
+    }
+
+    private fun rerenderIdCardFaces(cfg: IdCardA4Config) {
+        val f = idCardFrontState.value
+        val b = idCardBackState.value
+        if (f == null && b == null) return
+        idCardBusyState.value = true
+        executor.execute {
+            val nf = f?.let { IdCardSessionRepository.rerenderFace(it, cfg) }
+            val nb = b?.let { IdCardSessionRepository.rerenderFace(it, cfg) }
+            runOnUiThread {
+                idCardBusyState.value = false
+                if (nf != null && idCardFrontState.value?.id == nf.id) idCardFrontState.value = nf
+                if (nb != null && idCardBackState.value?.id == nb.id) idCardBackState.value = nb
+            }
+        }
+    }
+
+    private fun exportIdCardA4ToPdf(requestedFileName: String) {
+        val front = idCardFrontState.value
+        val back = idCardBackState.value
+        if (front == null && back == null) {
+            Toast.makeText(this, R.string.idcard_need_one_face, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cfg = idCardConfigState.value
+        idCardBusyState.value = true
+        executor.execute {
+            val fBmp = IdCardSessionRepository.loadProcessedBitmap(front)
+            val bBmp = IdCardSessionRepository.loadProcessedBitmap(back)
+            val sheetBmp = try {
+                IdCardComposer.composeA4Sheet(
+                    frontBmp = fBmp,
+                    backBmp = bBmp,
+                    config = cfg,
+                    dpi = 300,
+                    drawEmptyPlaceholders = false
+                )
+            } finally {
+                if (fBmp != null && !fBmp.isRecycled) fBmp.recycle()
+                if (bBmp != null && !bBmp.isRecycled) bBmp.recycle()
+            }
+            val existingNames = RecentPdfRepository.loadAll(this).map { it.displayName }
+            val fallbackName = PdfNameFormatter.peekNextFileName(this, existingNames)
+            val pdfFileName = PdfNameFormatter.sanitizeCustomFileName(requestedFileName, fallbackName)
+            PdfNameFormatter.recordUsedFileNameIfDefault(this, pdfFileName)
+
+            val cacheFile = try {
+                ScanImageHelper.saveScanPdfToCache(
+                    context = this,
+                    bitmaps = listOf(sheetBmp),
+                    a4Page = true,
+                    fileName = pdfFileName
+                )
+            } finally {
+                if (!sheetBmp.isRecycled) sheetBmp.recycle()
+            }
+            if (cacheFile == null) {
+                runOnUiThread {
+                    idCardBusyState.value = false
+                    Toast.makeText(this, R.string.status_pdf_saved_fail, Toast.LENGTH_SHORT).show()
+                }
+                return@execute
+            }
+            val savedItem = RecentPdfRepository.saveScannedPdf(
+                context = this,
+                sourcePdfFile = cacheFile,
+                isA4 = true,
+                dpiLabel = "IDcard · 300 DPI",
+                customDisplayName = pdfFileName
+            )
+            val updatedList = RecentPdfRepository.loadAll(this)
+            val targetFile = savedItem?.let { File(it.filePath) } ?: cacheFile
+            IdCardSessionRepository.clear(this)
+
+            runOnUiThread {
+                idCardBusyState.value = false
+                recentPdfsState.value = updatedList
+                idCardFrontState.value = null
+                idCardBackState.value = null
                 pdfReader.openFile(targetFile, titleHint = pdfFileName) { ok ->
                     if (ok) {
                         switchMode(UiMode.PDF_READER)
@@ -1466,6 +1809,14 @@ class MainActivity : ComponentActivity() {
                     statusPill.text = when {
                         justPinned -> getString(R.string.status_pin_locked)
                         framePinMode -> getString(R.string.status_pin_waiting)
+                        cameraPurpose == CameraPurpose.ID_CARD_FRONT && stabilized.state != TrackingState.LOCKED ->
+                            getString(R.string.idcard_camera_front_hint)
+                        cameraPurpose == CameraPurpose.ID_CARD_BACK && stabilized.state != TrackingState.LOCKED ->
+                            getString(R.string.idcard_camera_back_hint)
+                        cameraPurpose == CameraPurpose.ID_CARD_FRONT ->
+                            "${getString(R.string.idcard_camera_front_pill)} · $pct%"
+                        cameraPurpose == CameraPurpose.ID_CARD_BACK ->
+                            "${getString(R.string.idcard_camera_back_pill)} · $pct%"
                         stabilized.state == TrackingState.SEARCHING -> getString(R.string.status_searching)
                         stabilized.state == TrackingState.ACQUIRING -> getString(R.string.status_acquiring)
                         stabilized.state == TrackingState.HOLDING -> getString(R.string.status_holding, pct)
@@ -1527,6 +1878,7 @@ class MainActivity : ComponentActivity() {
         pdfReader.closeDocument()
         editingRawBitmap?.recycle(); editingRawBitmap = null
         BatchSessionRepository.clearSession(this)
+        IdCardSessionRepository.clear(this)
         executor.shutdown()
     }
 
